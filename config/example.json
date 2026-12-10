@@ -1,0 +1,11 @@
+{
+  "model": {
+    "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+    "name": "",
+    "api_key_env": "ARK_API_KEY"
+  },
+  "paths": {
+    "resources": "resources",
+    "data": "data"
+  }
+}
