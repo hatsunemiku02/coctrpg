@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -31,17 +32,21 @@ void print_help() {
         << "/history                        读取当前群历史\n"
         << "/reply [AI的ID]                 请求指定 AI 回应，默认 kp\n"
         << "/reset                          清空当前群历史\n"
-        << "/roll 数量 面数 [修正项]        真实掷骰\n"
+        << "/roll 数量 面数 [修正项]        向群内工具机器人请求真实掷骰\n"
         << "/card create ID 名称 [字段=值 ...]  创建角色卡\n"
         << "/card show ID                   查看角色卡\n"
         << "/card change ID 字段 差量       修改已有数值\n"
         << "/card items ID [物品 ...]       设置物品列表\n"
         << "/card tags ID [标签 ...]        设置状态标签\n"
+        << "/card import JSON               向机器人发送角色卡 JSON\n"
         << "/card save ID 文件 | /card load 文件  JSON 保存/载入\n"
         << "/combat start 角色卡ID ...      按给定顺序开始战斗\n"
         << "/combat show | next | stop      查看/推进/结束战斗\n"
         << "/help | /quit                   帮助/退出\n\n"
         << "普通文字发送到当前群；群内有 AI KP 时，默认请求它回应。\n"
+        << "/roll 和 /card 作为聊天消息发送，机器人以发起者权限执行并回复。\n"
+        << "主群默认有工具机器人 tools；其他群可用 /invite tools 邀请。\n"
+        << "工具命令不自动请求 AI，执行后可用 /reply 让 AI 读取结果。\n"
         << "聊天和战斗仅保存在内存中；角色卡可单独保存为 JSON。\n";
 }
 
@@ -133,12 +138,15 @@ public:
                                coctrpg::GameRole::kp);
         configure_local_access(game_, "player");
         configure_local_access(game_, "kp");
+        game_.chat.add_participant({game_.tool_robot.participant_id(), "游戏工具机器人",
+                                    coctrpg::ParticipantType::robot});
         if (!local) {
             auto config = coctrpg::console::load_config(config_path);
             std::cout << "模型：" << config.model.name << "\n";
             game_.participants.bind_agent("kp", std::move(config));
         }
-        group_ = game_.chat.create_group(actor_, "主群", {"kp"});
+        group_ = game_.chat.create_group(actor_, "主群",
+                                         {"kp", game_.tool_robot.participant_id()});
         std::cout << "CoC TRPG · " << (local ? "本地真人模式" : "AI KP 模式") << "\n"
                   << "当前真人 player，当前群 " << group_ << "；/help 查看命令。\n";
     }
@@ -153,7 +161,12 @@ public:
             }
             try {
                 if (input.front() == '/') {
-                    if (!command(arguments(input))) {
+                    std::istringstream stream(input);
+                    std::string cmd;
+                    stream >> cmd;
+                    if (cmd == "/roll" || cmd == "/card") {
+                        tool_command(input);
+                    } else if (!command(arguments(input))) {
                         break;
                     }
                 } else {
@@ -198,54 +211,46 @@ private:
         }
     }
 
-    void card_command(const std::vector<std::string>& args) {
-        require_size(args, 2, args.size());
-        const auto& operation = args[1];
-        if (operation == "create") {
-            require_size(args, 4, args.size());
-            coctrpg::CharacterCard card;
-            card.id = args[2];
-            card.name = args[3];
-            for (std::size_t index = 4; index < args.size(); ++index) {
-                const auto separator = args[index].find('=');
-                if (separator == std::string::npos) {
-                    throw std::invalid_argument("角色字段格式须为 字段=整数。");
+    std::optional<coctrpg::RobotReply> send_tool_command(const std::string& text) {
+        const auto message = game_.chat.send_message(actor_, group_, text);
+        const auto group = game_.chat.group(actor_, group_);
+        for (const auto& id : group.members) {
+            if (id == game_.tool_robot.participant_id()) {
+                auto result = game_.tool_robot.handle(group_, message.id);
+                if (result) {
+                    std::cout << game_.chat.participant(id).name << "：\n"
+                              << result->message.text << "\n";
                 }
-                const auto key = args[index].substr(0, separator);
-                if (!card.values.emplace(key, number<int>(args[index].substr(separator + 1)))
-                         .second) {
-                    throw std::invalid_argument("角色字段重复：" + key);
-                }
+                return result;
             }
-            game_.characters.create(actor_, std::move(card));
-            std::cout << "角色卡已创建：" << args[2] << "\n";
-        } else if (operation == "show") {
-            require_size(args, 3, 3);
-            std::cout << game_.characters.save(actor_, args[2]) << "\n";
-        } else if (operation == "change") {
-            require_size(args, 5, 5);
-            const auto value = game_.characters.change_value(
-                actor_, args[2], args[3], number<int>(args[4]));
-            std::cout << args[3] << " = " << value << "\n";
-        } else if (operation == "items" || operation == "tags") {
-            require_size(args, 3, args.size());
-            std::vector<std::string> values(args.begin() + 3, args.end());
-            if (operation == "items") {
-                game_.characters.set_items(actor_, args[2], std::move(values));
+        }
+        std::cout << "命令已发送；当前群没有工具机器人，可用 /invite tools 邀请。\n";
+        return std::nullopt;
+    }
+
+    void tool_command(const std::string& text) {
+        std::istringstream stream(text);
+        std::string command;
+        std::string operation;
+        stream >> command >> operation;
+        if (command == "/card" && (operation == "load" || operation == "save")) {
+            // 文件路径只在本地界面使用；群内收到的是 JSON 或查看命令。
+            const auto args = arguments(text);
+            if (operation == "load") {
+                require_size(args, 3, 3);
+                send_tool_command("/card import " + read_file(args[2]));
             } else {
-                game_.characters.set_tags(actor_, args[2], std::move(values));
+                require_size(args, 4, 4);
+                std::ostringstream request;
+                request << "/card show " << std::quoted(args[2]);
+                const auto result = send_tool_command(request.str());
+                if (result && result->success && result->character_json) {
+                    write_file(args[3], *result->character_json);
+                    std::cout << "角色卡已保存：" << args[3] << "\n";
+                }
             }
-            std::cout << "角色资料已更新。\n";
-        } else if (operation == "save") {
-            require_size(args, 4, 4);
-            write_file(args[3], game_.characters.save(actor_, args[2]));
-            std::cout << "角色卡已保存：" << args[3] << "\n";
-        } else if (operation == "load") {
-            require_size(args, 3, 3);
-            const auto id = game_.characters.load(actor_, read_file(args[2]));
-            std::cout << "角色卡已载入：" << id << "\n";
         } else {
-            throw std::invalid_argument("未知角色卡操作，/help 查看用法。");
+            send_tool_command(text);
         }
     }
 
@@ -288,7 +293,8 @@ private:
             require_size(args, 1, 1);
             for (const auto& person : game_.chat.participants()) {
                 std::cout << person.id << " / " << person.name << " / "
-                          << (person.type == coctrpg::ParticipantType::ai ? "AI" : "真人")
+                          << (person.type == coctrpg::ParticipantType::ai ? "AI" :
+                              person.type == coctrpg::ParticipantType::robot ? "机器人" : "真人")
                           << "\n";
             }
         } else if (cmd == "/add") {
@@ -301,7 +307,7 @@ private:
         } else if (cmd == "/as") {
             require_size(args, 2, 2);
             if (game_.chat.participant(args[1]).type != coctrpg::ParticipantType::human) {
-                throw std::invalid_argument("真人入口不能切换为 AI 身份。");
+                throw std::invalid_argument("真人入口只能切换为真人身份。");
             }
             actor_ = args[1];
             std::cout << "当前真人：" << actor_ << "；/groups 查看可读群，/use 切换。\n";
@@ -349,18 +355,6 @@ private:
             require_size(args, 1, 1);
             game_.chat.clear_messages(actor_, group_);
             std::cout << "当前群历史已清空，AI 提示词与初始场景保留。\n";
-        } else if (cmd == "/roll") {
-            require_size(args, 3, 4);
-            const auto result = game_.dice.roll(
-                actor_, {number<int>(args[1]), number<int>(args[2]),
-                         args.size() == 4 ? number<int>(args[3]) : 0});
-            std::cout << "骰点：";
-            for (const auto value : result.rolls) {
-                std::cout << " " << value;
-            }
-            std::cout << "；总值：" << result.total << "\n";
-        } else if (cmd == "/card") {
-            card_command(args);
         } else if (cmd == "/combat") {
             combat_command(args);
         } else {

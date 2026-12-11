@@ -7,6 +7,7 @@ Game::Game()
       characters(character_permissions),
       dice(dice_permissions),
       combat(character_permissions, characters),
-      participants(chat) {}
+      participants(chat),
+      tool_robot("tools", chat, characters, dice) {}
 
 }  // namespace coctrpg

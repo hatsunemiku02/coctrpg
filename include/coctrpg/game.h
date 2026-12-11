@@ -4,6 +4,7 @@
 #include "coctrpg/game/chat_permissions.h"
 #include "coctrpg/game/dice_permissions.h"
 #include "coctrpg/game/participant_manager.h"
+#include "coctrpg/tool_robot.h"
 
 namespace coctrpg {
 
@@ -23,6 +24,7 @@ public:
     DiceRoller dice;
     CombatTracker combat;
     ParticipantManager participants;
+    ToolRobot tool_robot;
 };
 
 }  // namespace coctrpg

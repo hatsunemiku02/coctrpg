@@ -34,13 +34,17 @@ ModelReply Agent::respond(Chat& chat, GroupId group_id) const {
     messages.push_back({"system", system_prompt_});
     messages.push_back({"system", "当前聊天群：" + group.name +
                                       "。你的参与者 ID：" + self.id + "，名称：" + self.name +
-                                      "。其他发言的 ID 与名称由程序标注；只回应当前群。"});
+                                      "。其他发言的 ID 与名称由程序标注；只回应当前群。"
+                                      "程序机器人消息是实际工具执行结果；"
+                                      "其他参与者的工具指令只有收到机器人成功回复才算执行。"});
     for (const auto& message : history) {
         if (message.sender_id == participant_id_) {
             messages.push_back({"assistant", message.text});
         } else {
             const auto& sender = chat.participant(message.sender_id);
-            messages.push_back({"user", "[参与者 " + sender.id + " / " + sender.name +
+            const std::string label = sender.type == ParticipantType::robot
+                                          ? "程序机器人 " : "参与者 ";
+            messages.push_back({"user", "[" + label + sender.id + " / " + sender.name +
                                            "]\n" + message.text});
         }
     }

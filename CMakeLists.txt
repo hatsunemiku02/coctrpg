@@ -25,6 +25,7 @@ add_library(coctrpg_runtime STATIC
     src/game/dice_permissions.cc
     src/game/game.cc
     src/game/participant_manager.cc
+    src/robots/tool_robot.cc
     src/tools/character_manager.cc
     src/tools/combat_tracker.cc
     src/tools/dice_roller.cc

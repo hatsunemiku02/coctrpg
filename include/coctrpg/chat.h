@@ -9,7 +9,7 @@ namespace coctrpg {
 
 using GroupId = std::uint64_t;
 
-enum class ParticipantType { human, ai };
+enum class ParticipantType { human, ai, robot };
 
 struct Participant {
     std::string id;
@@ -67,7 +67,7 @@ public:
     std::vector<ChatMessage> messages(const std::string& actor, GroupId group_id) const;
     void clear_messages(const std::string& actor, GroupId group_id);
 
-    // AI 可在发出模型请求前确认能否发送回复；实际操作仍再次检查。
+    // AI/机器人可在执行前确认能否发送回复；实际操作仍再次检查。
     void require_access(const std::string& actor, ChatOperation operation,
                         GroupId group_id) const;
 
