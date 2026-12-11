@@ -3,9 +3,13 @@
 #include "coctrpg/character_manager.h"
 #include "coctrpg/chat.h"
 #include "coctrpg/dice_roller.h"
+#include "coctrpg/function_tools.h"
+#include "coctrpg/materials.h"
+#include "coctrpg/progress.h"
 
 #include <map>
 #include <optional>
+#include <tuple>
 
 namespace coctrpg {
 
@@ -17,16 +21,20 @@ struct RobotReply {
 };
 
 // 将聊天命令连接到工具模块；不调用模型、不持有另一份游戏状态。
-class ToolRobot {
+class ToolRobot : public FunctionTools {
 public:
     ToolRobot(std::string participant_id, Chat& chat,
-              CharacterManager& characters, DiceRoller& dice);
+              CharacterManager& characters, DiceRoller& dice,
+              Materials* materials = nullptr, Progress* progress = nullptr);
 
     const std::string& participant_id() const { return participant_id_; }
 
     // 只处理聊天中已保存的消息；普通文字和机器人消息返回 nullopt。
     // 同一消息 ID 只执行一次；发送回复失败后可重试，不重复改变状态。
     std::optional<RobotReply> handle(GroupId group_id, std::uint64_t message_id);
+    std::vector<ToolDefinition> definitions() const override;
+    std::string execute(const ToolContext& context, const ToolCall& call) override;
+    std::string context(const std::string& actor, GroupId group) const override;
 
 private:
     struct Execution {
@@ -37,12 +45,24 @@ private:
     };
 
     Execution execute(const ChatMessage& message);
+    std::string execute_function(const ToolContext& context, const ToolCall& call);
+
+    struct FunctionExecution {
+        std::string name;
+        std::string arguments;
+        std::string result;
+        std::optional<ChatMessage> reply;
+    };
 
     std::string participant_id_;
     Chat& chat_;
     CharacterManager& characters_;
     DiceRoller& dice_;
+    Materials* materials_;
+    Progress* progress_;
     std::map<std::uint64_t, Execution> executions_;
+    std::map<std::tuple<std::string, GroupId, std::uint64_t, std::string>,
+             FunctionExecution> function_executions_;
 };
 
 }  // namespace coctrpg

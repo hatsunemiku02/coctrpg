@@ -24,6 +24,8 @@ private:
     std::optional<RobotReply> send_tool_command(const std::string& text);
     void tool_command(const std::string& text);
     void combat_command(const std::vector<std::string>& args);
+    void rules_command(const std::vector<std::string>& args);
+    void progress_command(const std::vector<std::string>& args);
     bool command(const std::vector<std::string>& args);
 
     Game game_;

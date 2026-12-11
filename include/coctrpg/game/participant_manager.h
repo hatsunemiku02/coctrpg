@@ -13,7 +13,7 @@ enum class GameRole { kp, pl, npc };
 
 class ParticipantManager {
 public:
-    explicit ParticipantManager(Chat& chat);
+    explicit ParticipantManager(Chat& chat, FunctionTools* tools = nullptr);
 
     // 可信登记入口；Game 负责管理权限和默认授权。
     void add(Participant participant, GameRole role,
@@ -30,6 +30,7 @@ private:
     };
 
     Chat& chat_;
+    FunctionTools* tools_;
     std::map<std::string, Entry> participants_;
 };
 

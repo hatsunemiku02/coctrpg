@@ -1,11 +1,11 @@
 #pragma once
 
-#include "coctrpg/model.h"
+#include "coctrpg/game.h"
 
 #include <filesystem>
 
 namespace coctrpg::console {
 
-AgentConfig load_config(const std::filesystem::path& path);
+GameConfig load_config(const std::filesystem::path& path);
 
 }  // namespace coctrpg::console

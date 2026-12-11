@@ -5,7 +5,8 @@
 
 namespace coctrpg {
 
-ParticipantManager::ParticipantManager(Chat& chat) : chat_(chat) {}
+ParticipantManager::ParticipantManager(Chat& chat, FunctionTools* tools)
+    : chat_(chat), tools_(tools) {}
 
 void ParticipantManager::add(Participant participant, GameRole role,
                              std::optional<AgentConfig> config) {
@@ -15,7 +16,7 @@ void ParticipantManager::add(Participant participant, GameRole role,
         if (participant.type != ParticipantType::ai) {
             throw std::invalid_argument("只能给 AI 参与者绑定模型。");
         }
-        agent = std::make_unique<ai::Agent>(id, std::move(*config));
+        agent = std::make_unique<ai::Agent>(id, std::move(*config), tools_);
     }
     chat_.add_participant(std::move(participant));
     participants_.emplace(id, Entry{role, std::move(agent)});
@@ -40,7 +41,7 @@ void ParticipantManager::bind_agent(const std::string& id, AgentConfig config) {
     if (chat_.participant(id).type != ParticipantType::ai) {
         throw std::invalid_argument("只能给 AI 参与者绑定模型。");
     }
-    auto agent = std::make_unique<ai::Agent>(id, std::move(config));
+    auto agent = std::make_unique<ai::Agent>(id, std::move(config), tools_);
     participants_.at(id).agent = std::move(agent);
 }
 

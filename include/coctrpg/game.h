@@ -3,7 +3,9 @@
 #include "coctrpg/game/character_permissions.h"
 #include "coctrpg/game/chat_permissions.h"
 #include "coctrpg/game/dice_permissions.h"
+#include "coctrpg/game/material_permissions.h"
 #include "coctrpg/game/participant_manager.h"
+#include "coctrpg/game/progress_permissions.h"
 #include "coctrpg/tool_robot.h"
 
 #include <optional>
@@ -14,6 +16,7 @@ struct GameConfig {
     Participant kp{"kp", "KP", ParticipantType::human};
     Participant pl{"player", "玩家", ParticipantType::human};
     std::optional<AgentConfig> kp_agent;
+    std::vector<RuleSource> rules;
 };
 
 // 装配模块，统一初始化和参与者管理；具体业务直接调用对应模块。
@@ -42,12 +45,16 @@ public:
     ChatPermissions chat_permissions;
     CharacterPermissions character_permissions;
     DicePermissions dice_permissions;
+    MaterialPermissions material_permissions;
     Chat chat;
+    ProgressPermissions progress_permissions;
     CharacterManager characters;
     DiceRoller dice;
     CombatTracker combat;
-    ParticipantManager participants;
+    Materials materials;
+    Progress progress;
     ToolRobot tool_robot;
+    ParticipantManager participants;
 
 private:
     void require_admin(const std::string& actor) const;

@@ -2,6 +2,7 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <charconv>
 #include <fstream>
 #include <iomanip>
@@ -57,12 +58,11 @@ Integer number(const std::string& text) {
 }
 
 GameConfig game_config(bool local, const std::filesystem::path& config_path) {
-    GameConfig config;
-    if (!local) {
-        config.kp.type = ParticipantType::ai;
-        config.kp_agent = load_config(config_path);
-        std::cout << "模型：" << config.kp_agent->model.name << "\n";
+    if (local) {
+        return {};
     }
+    auto config = load_config(config_path);
+    std::cout << "模型：" << config.kp_agent->model.name << "\n";
     return config;
 }
 
@@ -123,6 +123,13 @@ void Console::print_help() {
         << "/card tags ID [标签 ...]        设置状态标签\n"
         << "/card import JSON               向机器人发送角色卡 JSON\n"
         << "/card save ID 文件 | /card load 文件  JSON 保存/载入\n"
+        << "/rules load 文件                加载 UTF-8 Markdown/txt（管理员，公开资料）\n"
+        << "/rules search \"关键词 关键词\"   检索原文与文件行号\n"
+        << "/progress show                  查看当前群可见进度\n"
+        << "/progress set ID 类型 范围 正文  保存事实（KP/管理员）\n"
+        << "  类型：location|clue|npc|event|pending；范围：public|group|keeper\n"
+        << "/progress remove ID             删除进度记录（KP/管理员）\n"
+        << "/progress save 文件 | load 文件  保存/恢复进度 JSON（管理员）\n"
         << "/combat start 角色卡ID ...      按给定顺序开始战斗\n"
         << "/combat show | next | stop      查看/推进/结束战斗\n"
         << "/help | /quit                   帮助/退出\n\n"
@@ -131,7 +138,7 @@ void Console::print_help() {
         << "主群默认有工具机器人 tools；其他群可用 /invite tools 邀请。\n"
         << "工具命令不自动请求 AI，执行后可用 /reply 让 AI 读取结果。\n"
         << "真人 KP 模式由 KP 管理游戏；AI KP 模式由真人 PL 管理。\n"
-        << "聊天和战斗仅保存在内存中；角色卡可单独保存为 JSON。\n";
+        << "角色卡与进度可各自保存 JSON；进度存档不包含群、聊天、卡片或骰点记录。\n";
 }
 
 Console::Console(bool local, const std::filesystem::path& config_path)
@@ -140,7 +147,8 @@ Console::Console(bool local, const std::filesystem::path& config_path)
       group_(game_.main_group_id()) {
     std::cout << "CoC TRPG · " << (local ? "本地真人模式" : "AI KP 模式") << "\n"
               << "当前真人 " << actor_ << "，管理员 " << game_.admin_id()
-              << "，当前群 " << group_ << "；/help 查看命令。\n";
+              << "，当前群 " << group_ << "；/help 查看命令。\n"
+              << "已加载规则来源：" << game_.materials.sources().size() << "\n";
 }
 
 void Console::run() {
@@ -172,7 +180,25 @@ void Console::run() {
 }
 
 void Console::reply(const std::string& id) {
-    const auto result = game_.participants.agent(id).respond(game_.chat, group_);
+    const auto history = game_.chat.messages(actor_, group_);
+    const auto last = history.empty() ? 0 : history.back().id;
+    const auto print_tools = [&] {
+        for (const auto& message : game_.chat.messages(actor_, group_)) {
+            if (message.id > last &&
+                game_.chat.participant(message.sender_id).type == ParticipantType::robot) {
+                std::cout << game_.chat.participant(message.sender_id).name << "：\n"
+                          << message.text << "\n";
+            }
+        }
+    };
+    ModelReply result;
+    try {
+        result = game_.participants.agent(id).respond(game_.chat, group_);
+    } catch (...) {
+        print_tools();
+        throw;
+    }
+    print_tools();
     std::cout << game_.chat.participant(id).name << "：\n" << result.text << "\n"
               << "[耗时 " << result.elapsed.count() << " ms";
     if (result.prompt_tokens) {
@@ -357,13 +383,76 @@ bool Console::command(const std::vector<std::string>& args) {
     } else if (cmd == "/reset") {
         require_size(args, 1, 1);
         game_.chat.clear_messages(actor_, group_);
-        std::cout << "当前群历史已清空，AI 提示词与初始场景保留。\n";
+        std::cout << "当前群历史已清空，AI 提示词、场景资料与已保存进度保留。\n";
+    } else if (cmd == "/rules") {
+        rules_command(args);
+    } else if (cmd == "/progress") {
+        progress_command(args);
     } else if (cmd == "/combat") {
         combat_command(args);
     } else {
         throw std::invalid_argument("未知命令，/help 查看用法。");
     }
     return true;
+}
+
+void Console::rules_command(const std::vector<std::string>& args) {
+    require_size(args, 3, 3);
+    if (args[1] == "load") {
+        game_.materials.load(actor_, {std::filesystem::path(args[2]).filename().string(),
+                                      read_file(args[2])});
+        std::cout << "规则资料已加载；该资料可供全团检索。\n";
+    } else if (args[1] == "search") {
+        game_.chat.require_access(actor_, ChatOperation::read, group_);
+        const auto found = game_.materials.search(args[2]);
+        for (const auto& passage : found) {
+            std::cout << passage.source << " / " << passage.chapter << " / 行 "
+                      << passage.first_line << "–" << passage.last_line
+                      << (passage.truncated ? "（节选）" : "") << "\n" << passage.text << "\n";
+        }
+        if (found.empty()) {
+            std::cout << "未找到规则原文；已加载来源：" << game_.materials.sources().size() << "\n";
+        }
+    } else {
+        throw std::invalid_argument("未知规则操作，/help 查看用法。");
+    }
+}
+
+void Console::progress_command(const std::vector<std::string>& args) {
+    require_size(args, 2, 6);
+    if (args[1] == "show") {
+        require_size(args, 2, 2);
+        std::cout << game_.progress.context(actor_, group_) << "\n";
+    } else if (args[1] == "set") {
+        require_size(args, 6, 6);
+        const std::vector<std::string> kinds{"location", "clue", "npc", "event", "pending"};
+        const auto found = std::find(kinds.begin(), kinds.end(), args[3]);
+        if (found == kinds.end() ||
+            (args[4] != "public" && args[4] != "group" && args[4] != "keeper")) {
+            throw std::invalid_argument("未知进度类型或范围，/help 查看用法。");
+        }
+        const auto visibility = args[4] == "public" ? ProgressVisibility::public_fact :
+                                args[4] == "group" ? ProgressVisibility::group :
+                                                     ProgressVisibility::keeper;
+        game_.progress.update(actor_, {args[2], static_cast<ProgressKind>(found - kinds.begin()),
+                                       args[5], visibility,
+                                       visibility == ProgressVisibility::group ? group_ : 0});
+        std::cout << "进度已保存。\n";
+    } else if (args[1] == "remove") {
+        require_size(args, 3, 3);
+        game_.progress.remove(actor_, args[2]);
+        std::cout << "进度记录已删除。\n";
+    } else if (args[1] == "save") {
+        require_size(args, 3, 3);
+        write_file(args[2], game_.progress.save(actor_));
+        std::cout << "进度存档已保存：" << args[2] << "\n";
+    } else if (args[1] == "load") {
+        require_size(args, 3, 3);
+        game_.progress.restore(actor_, read_file(args[2]));
+        std::cout << "进度已恢复；仅恢复进度，相关群需已创建，角色卡需单独载入。\n";
+    } else {
+        throw std::invalid_argument("未知进度操作，/help 查看用法。");
+    }
 }
 
 }  // namespace coctrpg::console

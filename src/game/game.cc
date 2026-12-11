@@ -27,12 +27,16 @@ Game::Game(GameConfig config)
       chat_permissions(admin_id_, kp_id_),
       character_permissions(admin_id_),
       dice_permissions(admin_id_),
+      material_permissions(admin_id_),
       chat(chat_permissions),
+      progress_permissions(admin_id_, kp_id_, chat),
       characters(character_permissions),
       dice(dice_permissions),
       combat(character_permissions, characters),
-      participants(chat),
-      tool_robot("tools", chat, characters, dice) {
+      materials(material_permissions),
+      progress(progress_permissions),
+      tool_robot("tools", chat, characters, dice, &materials, &progress),
+      participants(chat, &tool_robot) {
     validate_participant(config.kp, config.kp_agent);
     if (config.pl.type != ParticipantType::human) {
         throw std::invalid_argument("首版游戏必须有一个真人 PL。");
@@ -50,6 +54,9 @@ Game::Game(GameConfig config)
     chat.add_participant({tool_robot.participant_id(), "游戏工具机器人", ParticipantType::robot});
     main_group_id_ = chat.create_group(admin_id_, "主群",
                                       {kp_id_, pl_id, tool_robot.participant_id()});
+    for (auto& source : config.rules) {
+        materials.load(admin_id_, std::move(source));
+    }
 }
 
 void Game::require_admin(const std::string& actor) const {

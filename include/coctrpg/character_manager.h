@@ -30,6 +30,7 @@ public:
 
     void create(const std::string& actor, CharacterCard card);
     CharacterCard read(const std::string& actor, const std::string& id) const;
+    std::vector<CharacterCard> list(const std::string& actor) const;
     std::string save(const std::string& actor, const std::string& id) const;
     std::string load(const std::string& actor, const std::string& json);
     int change_value(const std::string& actor, const std::string& id,

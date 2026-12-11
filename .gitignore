@@ -3,3 +3,6 @@
 /cmake-build-*/
 /data/
 /config/local.json
+/resources/rulebooks/
+/resources/rules/*
+!/resources/rules/.gitkeep

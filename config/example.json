@@ -5,12 +5,17 @@
     "api_key_env": "ARK_API_KEY",
     "timeout_seconds": 60
   },
+  "agent": {
+    "max_requests": 8,
+    "max_tool_calls": 16
+  },
   "kp": {
     "prompt_file": "prompts/kp.txt",
     "scenario_file": "scenarios/intro.md"
   },
   "paths": {
     "resources": "../resources",
+    "rules_directory": "rules",
     "data": "../data"
   }
 }

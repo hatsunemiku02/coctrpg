@@ -25,10 +25,14 @@ add_library(coctrpg_runtime STATIC
     src/game/dice_permissions.cc
     src/game/game.cc
     src/game/participant_manager.cc
+    src/game/progress_permissions.cc
+    src/materials/materials.cc
     src/robots/tool_robot.cc
+    src/robots/function_tools.cc
     src/tools/character_manager.cc
     src/tools/combat_tracker.cc
     src/tools/dice_roller.cc
+    src/tools/progress.cc
 )
 
 target_include_directories(coctrpg_runtime

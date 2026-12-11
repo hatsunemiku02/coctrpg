@@ -75,6 +75,16 @@ CharacterCard CharacterManager::read(const std::string& actor,
     return find(id);
 }
 
+std::vector<CharacterCard> CharacterManager::list(const std::string& actor) const {
+    std::vector<CharacterCard> result;
+    for (const auto& entry : characters_) {
+        if (authorization_.allows(actor, CharacterOperation::read, entry.first)) {
+            result.push_back(entry.second);
+        }
+    }
+    return result;
+}
+
 std::string CharacterManager::save(const std::string& actor, const std::string& id) const {
     require_access(actor, CharacterOperation::read, id);
     const auto& card = find(id);

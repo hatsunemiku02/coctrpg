@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -110,10 +111,6 @@ ModelReply parse_reply(const Json& response) {
         throw std::runtime_error("模型响应缺少有效的 message。");
     }
     const auto& message = choice["message"];
-    if (message.contains("tool_calls") && !message["tool_calls"].is_null() &&
-        (!message["tool_calls"].is_array() || !message["tool_calls"].empty())) {
-        throw std::runtime_error("模型返回了工具请求；当前阶段尚未接入工具。");
-    }
     if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) {
         const auto reason = choice["finish_reason"].get<std::string>();
         if (reason == "length") {
@@ -123,13 +120,41 @@ ModelReply parse_reply(const Json& response) {
             throw std::runtime_error("模型服务未提供本轮回复（content_filter）。");
         }
     }
-    if (!message.contains("content") || !message["content"].is_string()) {
+    ModelReply reply;
+    if (message.contains("tool_calls") && !message["tool_calls"].is_null()) {
+        if (!message["tool_calls"].is_array()) {
+            throw std::runtime_error("模型 tool_calls 必须是数组。");
+        }
+        std::set<std::string> ids;
+        for (const auto& call : message["tool_calls"]) {
+            if (!call.is_object() || !call.contains("id") || !call["id"].is_string() ||
+                call["id"].get_ref<const std::string&>().empty() ||
+                call.value("type", Json{}) != "function" ||
+                !call.contains("function") || !call["function"].is_object()) {
+                throw std::runtime_error("模型工具请求缺少有效的 id/type/function。");
+            }
+            const auto& function = call["function"];
+            if (!function.contains("name") || !function["name"].is_string() ||
+                function["name"].get_ref<const std::string&>().empty() ||
+                !function.contains("arguments") || !function["arguments"].is_string()) {
+                throw std::runtime_error("模型工具请求缺少有效的 name/arguments。");
+            }
+            const auto id = call["id"].get<std::string>();
+            if (!ids.insert(id).second) {
+                throw std::runtime_error("同批模型工具请求的 id 重复。");
+            }
+            reply.tool_calls.push_back({id, function["name"].get<std::string>(),
+                                       function["arguments"].get<std::string>()});
+        }
+    }
+    if (message.contains("content") && message["content"].is_string()) {
+        reply.text = message["content"].get<std::string>();
+    } else if (reply.tool_calls.empty() ||
+               (message.contains("content") && !message["content"].is_null())) {
         throw std::runtime_error("模型响应缺少文字回复。");
     }
-
-    ModelReply reply;
-    reply.text = message["content"].get<std::string>();
-    if (reply.text.find_first_not_of(" \t\r\n") == std::string::npos) {
+    if (reply.tool_calls.empty() &&
+        reply.text.find_first_not_of(" \t\r\n") == std::string::npos) {
         throw std::runtime_error("模型返回了空回复。");
     }
     if (response.contains("usage")) {
@@ -162,7 +187,8 @@ ModelClient::ModelClient(ModelConfig config) : config_(std::move(config)) {
     }
 }
 
-ModelReply ModelClient::complete(const std::vector<Message>& messages) const {
+ModelReply ModelClient::complete(const std::vector<Message>& messages,
+                                const std::vector<ToolDefinition>& tools) const {
     static CurlRuntime runtime;
     CurlHandle handle(curl_easy_init(), curl_easy_cleanup);
     if (!handle) {
@@ -171,11 +197,36 @@ ModelReply ModelClient::complete(const std::vector<Message>& messages) const {
 
     Json request_messages = Json::array();
     for (const auto& message : messages) {
-        request_messages.push_back({{"role", message.role}, {"content", message.content}});
+        Json entry{{"role", message.role}, {"content", message.content}};
+        if (!message.tool_calls.empty()) {
+            entry["tool_calls"] = Json::array();
+            if (message.content.empty()) {
+                entry["content"] = nullptr;
+            }
+            for (const auto& call : message.tool_calls) {
+                entry["tool_calls"].push_back(
+                    {{"id", call.id}, {"type", "function"},
+                     {"function", {{"name", call.name}, {"arguments", call.arguments}}}});
+            }
+        }
+        if (!message.tool_call_id.empty()) {
+            entry["tool_call_id"] = message.tool_call_id;
+        }
+        request_messages.push_back(std::move(entry));
     }
-    const auto request = Json{{"model", config_.name},
-                              {"messages", std::move(request_messages)},
-                              {"stream", false}}.dump();
+    Json document{{"model", config_.name}, {"messages", std::move(request_messages)},
+                  {"stream", false}};
+    if (!tools.empty()) {
+        document["tools"] = Json::array();
+        for (const auto& tool : tools) {
+            document["tools"].push_back(
+                {{"type", "function"},
+                 {"function", {{"name", tool.name}, {"description", tool.description},
+                               {"parameters", Json::parse(tool.parameters)}}}});
+        }
+        document["tool_choice"] = "auto";
+    }
+    const auto request = document.dump();
     const auto url = config_.base_url + "/chat/completions";
 
     CurlHeaders headers(nullptr, curl_slist_free_all);

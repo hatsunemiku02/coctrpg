@@ -51,11 +51,14 @@ int number(const std::string& text) {
 }  // namespace
 
 ToolRobot::ToolRobot(std::string participant_id, Chat& chat,
-                     CharacterManager& characters, DiceRoller& dice)
+                     CharacterManager& characters, DiceRoller& dice,
+                     Materials* materials, Progress* progress)
     : participant_id_(std::move(participant_id)),
       chat_(chat),
       characters_(characters),
-      dice_(dice) {}
+      dice_(dice),
+      materials_(materials),
+      progress_(progress) {}
 
 std::optional<RobotReply> ToolRobot::handle(GroupId group_id,
                                            std::uint64_t message_id) {
