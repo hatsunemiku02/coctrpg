@@ -305,6 +305,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         const auto& call = turn.calls[turn.next_call];
         const auto result = tools_->execute({participant_id_, group_id, turn.anchor}, call);
         turn.protocol.push_back({"tool", result, {}, call.id});
+        turn.result.tool_results.push_back({call, result});
         ++turn.next_call;
     }
     if (turn.finished) {

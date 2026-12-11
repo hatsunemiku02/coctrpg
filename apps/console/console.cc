@@ -3,6 +3,8 @@
 #include "config.h"
 #include "input.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <charconv>
 #include <fstream>
@@ -92,6 +94,52 @@ void write_file(const std::string& path, const std::string& text) {
     }
 }
 
+std::string card_filename(const std::string& id) {
+    const char* digits = "0123456789ABCDEF";
+    std::string result;
+    for (const unsigned char value : id) {
+        if ((value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
+            (value >= '0' && value <= '9') || value == '_' || value == '-') {
+            result += static_cast<char>(value);
+        } else {
+            result += '%';
+            result += digits[value >> 4];
+            result += digits[value & 15];
+        }
+    }
+    return result + ".json";
+}
+
+void write_save(const std::filesystem::path& directory,
+                const std::vector<std::pair<std::filesystem::path, std::string>>& files) {
+    if (directory.empty()) {
+        throw std::invalid_argument("存档目录不能为空。");
+    }
+    std::filesystem::create_directories(directory / "characters");
+    const auto staging = directory / (
+        ".pending-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!std::filesystem::create_directory(staging)) {
+        throw std::runtime_error("无法创建临时存档目录。");
+    }
+    try {
+        // 先完整写入临时文件，再逐个替换；写入失败不会截断已有文件。
+        for (const auto& file : files) {
+            const auto path = staging / file.first;
+            std::filesystem::create_directories(path.parent_path());
+            write_file(path.string(), file.second);
+        }
+        for (const auto& file : files) {
+            std::filesystem::rename(staging / file.first, directory / file.first);
+        }
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove_all(staging, ignored);
+        throw;
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(staging, ignored);
+}
+
 void print_combat(const CombatState& combat) {
     std::cout << "第 " << combat.round << " 轮，当前行动者："
               << combat.order.at(combat.turn) << "\n";
@@ -101,9 +149,10 @@ void print_combat(const CombatState& combat) {
 
 void Console::print_help() {
     std::cout
-        << "用法：coctrpg_cli [--local | --config 配置文件] [--help]\n"
+        << "用法：coctrpg_cli [--local | --config 配置文件] [--command 指令] [--help]\n"
         << "--local：无需密钥，模拟多个真人；默认模式使用 AI KP。\n"
         << "默认配置：config/local.json，不存在时使用 config/example.json。\n"
+        << "--command：启动时执行一条控制台指令，可重复指定。\n"
         << "带空格的名称或物品用双引号包住。\n\n"
         << "/people                         查看参与者\n"
         << "/add ID 名称 [pl|npc]           添加真人参与者（管理员）\n"
@@ -118,6 +167,8 @@ void Console::print_help() {
         << "/start                          管理员请 AI KP 导入角色并开始主持\n"
         << "/reply [AI的ID] [case名称]      请求 AI 回应，指定 case 仅管理员可用\n"
         << "/wait                           等待已积累和排队的 AI 回复完成\n"
+        << "/save [目录]                    自动整理进度并保存全部角色卡（管理员）\n"
+        << "  默认目录 data/save；自动等待完成，无需另输 /reply 或 /wait。\n"
         << "/reset                          清空当前群历史\n"
         << "/roll 数量 面数 [修正项]        向群内工具机器人请求真实掷骰\n"
         << "/card create ID 名称 [字段=值 ...]  创建角色卡\n"
@@ -147,7 +198,7 @@ void Console::print_help() {
         << "主群默认有工具机器人 tools；其他群可用 /invite tools 邀请。\n"
         << "工具命令不自动请求 AI，执行后可用 /reply 让 AI 读取结果。\n"
         << "真人 KP 模式由 KP 管理游戏；AI KP 模式由真人 PL 管理。\n"
-        << "角色卡与进度可各自保存 JSON；进度存档不包含群、聊天、卡片或骰点记录。\n";
+        << "/save 保存角色卡与进度 JSON；聊天、群、战斗和骰点记录不在存档内。\n";
 }
 
 Console::Console(bool local, const std::filesystem::path& config_path)
@@ -164,26 +215,25 @@ Console::Console(bool local, const std::filesystem::path& config_path)
     }
 }
 
-void Console::run() {
+void Console::run(const std::vector<std::string>& startup_commands) {
     Input terminal;
     std::string line;
-    bool prompt = true;
+    std::size_t startup_index = 0;
     for (;;) {
-        if (poll_responses()) {
-            prompt = true;
+        poll_responses(&terminal);
+        InputStatus status;
+        if (startup_index < startup_commands.size()) {
+            line = startup_commands[startup_index++];
+            status = InputStatus::line;
+        } else {
+            status = terminal.read(line, 20, actor_ + "@" + std::to_string(group_) + "> ");
         }
-        if (prompt) {
-            std::cout << actor_ << "@" << group_ << "> " << std::flush;
-            prompt = false;
-        }
-        const auto status = terminal.read(line, 20);
         if (status == InputStatus::ended) {
             break;
         }
         if (status == InputStatus::waiting) {
             continue;
         }
-        prompt = true;
         const auto input = trim(line);
         if (input.empty()) {
             continue;
@@ -250,22 +300,89 @@ void Console::reply(const std::string& id, const std::string& extra_prompt) {
     std::cout << "AI 回复请求已排队（群 " << group_ << "，" << id << "）。\n";
 }
 
-bool Console::poll_responses() {
+void Console::save(const std::filesystem::path& directory) {
+    if (actor_ != game_.admin_id()) {
+        throw std::runtime_error("只有真人管理员可以保存存档。");
+    }
+    game_.chat.require_access(actor_, ChatOperation::read, group_);
+    // 在调用模型前确认导出权限与目标目录。
+    game_.progress.save(actor_);
+    if (directory.empty()) {
+        throw std::invalid_argument("存档目录不能为空。");
+    }
+    std::filesystem::create_directories(directory / "characters");
+    const auto& kp = game_.chat.participant(game_.kp_id());
+    if (kp.type == ParticipantType::ai) {
+        game_.chat.require_access(actor_, ChatOperation::write, group_);
+        game_.chat.require_access(kp.id, ChatOperation::read, group_);
+        game_.chat.require_access(kp.id, ChatOperation::write, group_);
+        const auto prompt = load_case_prompt(config_path_, "save");
+        std::cout << "正在等待已有回复并整理存档，请稍候……\n";
+        wait_responses();
+        if (game_.responses.has_unfinished(kp.id, group_)) {
+            // 失败轮次先沿用原 case 续接，不能用保存提示覆盖旧任务。
+            reply(kp.id);
+            wait_responses();
+            if (game_.responses.has_unfinished(kp.id, group_)) {
+                throw std::runtime_error("已有 AI 轮次未完成，未写入存档；可再次 /save 重试。");
+            }
+        }
+        game_.chat.send_message(actor_, group_, "/save");
+        reply(kp.id, prompt);
+        const auto events = wait_responses();
+        const auto completed = std::find_if(events.begin(), events.end(),
+            [&](const ResponseEvent& event) {
+                return event.participant_id == kp.id && event.group == group_;
+            });
+        if (completed == events.end() || !completed->error.empty()) {
+            throw std::runtime_error("AI 未完成进度整理，未写入存档；可再次 /save 重试。");
+        }
+        bool confirmed = false;
+        for (const auto& tool : completed->reply.tool_results) {
+            if (tool.call.name != "read_progress" && tool.call.name != "update_progress" &&
+                tool.call.name != "remove_progress") {
+                continue;
+            }
+            const auto result = nlohmann::json::parse(tool.result, nullptr, false);
+            if (!result.is_object() || result.value("ok", nlohmann::json{}) != true) {
+                throw std::runtime_error("进度工具执行失败，未写入存档；可再次 /save 重试。");
+            }
+            confirmed = true;
+        }
+        if (!confirmed) {
+            throw std::runtime_error("KP 没有使用进度工具，未写入存档；可再次 /save 重试。");
+        }
+    } else {
+        std::cout << "真人 KP 模式：保存程序中已有的进度与角色卡。\n";
+    }
+    std::vector<std::pair<std::filesystem::path, std::string>> files;
+    for (const auto& card : game_.characters.list(actor_)) {
+        files.emplace_back(std::filesystem::path("characters") / card_filename(card.id),
+                           game_.characters.save(actor_, card.id));
+    }
+    const auto cards = files.size();
+    files.emplace_back("progress.json", game_.progress.save(actor_));
+    write_save(directory, files);
+    std::cout << "保存完成：" << directory.string() << "（" << cards << " 张角色卡及跑团进度）。\n"
+              << "可输入 /quit 退出。\n";
+}
+
+std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
     std::map<GroupId, std::uint64_t> before;
     for (const auto& group : game_.chat.groups(actor_)) {
         const auto history = game_.chat.messages(actor_, group.id);
         before[group.id] = history.empty() ? 0 : history.back().id;
     }
-    const auto events = game_.responses.poll();
-    bool printed = false;
+    auto events = game_.responses.poll();
+    std::ostringstream output;
+    std::ostringstream errors;
     for (const auto& group : before) {
         for (const auto& message : game_.chat.messages(actor_, group.first)) {
             if (message.id > group.second &&
                 game_.chat.participant(message.sender_id).type == ParticipantType::robot) {
-                std::cout << "\n[群 " << group.first << "] "
-                          << game_.chat.participant(message.sender_id).name << "：\n"
-                          << message.text << "\n";
-                printed = true;
+                output << "\n[群 " << group.first << "] "
+                       << game_.chat.participant(message.sender_id).name << "：\n"
+                       << message.text << "\n";
             }
         }
     }
@@ -274,36 +391,47 @@ bool Console::poll_responses() {
         if (!before.count(event.group)) {
             continue;
         }
-        printed = true;
         if (!event.error.empty()) {
-            std::cerr << "AI 回应失败（群 " << event.group << "，"
-                      << event.participant_id << "）：" << event.error
-                      << "\n已执行结果保留；可用 /start 或 /reply 重试。\n";
+            errors << "AI 回应失败（群 " << event.group << "，"
+                   << event.participant_id << "）：" << event.error
+                   << "\n已执行结果保留；可用 /start 或 /reply 重试。\n";
             continue;
         }
-        std::cout << "\n[群 " << event.group << "] "
-                  << game_.chat.participant(event.participant_id).name << "：\n"
-                  << (event.reply.text.empty() ? "（本轮继续等待）" : event.reply.text)
-                  << "\n[耗时 " << event.reply.elapsed.count() << " ms";
+        output << "\n[群 " << event.group << "] "
+               << game_.chat.participant(event.participant_id).name << "：\n"
+               << (event.reply.text.empty() ? "（本轮继续等待）" : event.reply.text)
+               << "\n[耗时 " << event.reply.elapsed.count() << " ms";
         if (event.reply.prompt_tokens) {
-            std::cout << "，输入 " << *event.reply.prompt_tokens << " token";
+            output << "，输入 " << *event.reply.prompt_tokens << " token";
         }
         if (event.reply.completion_tokens) {
-            std::cout << "，输出 " << *event.reply.completion_tokens << " token";
+            output << "，输出 " << *event.reply.completion_tokens << " token";
         }
-        std::cout << "]\n";
+        output << "]\n";
     }
-    return printed;
+    if (terminal) {
+        terminal->print(output.str());
+        terminal->print(errors.str(), true);
+    } else {
+        std::cout << output.str();
+        std::cerr << errors.str();
+    }
+    return events;
 }
 
-void Console::wait_responses() {
+std::vector<ResponseEvent> Console::wait_responses() {
+    std::vector<ResponseEvent> events;
     do {
-        poll_responses();
+        auto batch = poll_responses();
+        for (auto& event : batch) {
+            events.push_back(std::move(event));
+        }
         if (!game_.responses.has_work()) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     } while (true);
+    return events;
 }
 
 void Console::send(const std::string& text) {
@@ -480,6 +608,10 @@ bool Console::command(const std::vector<std::string>& args) {
     } else if (cmd == "/wait") {
         require_size(args, 1, 1);
         wait_responses();
+    } else if (cmd == "/save") {
+        require_size(args, 1, 2);
+        save(args.size() == 2 ? std::filesystem::path(args[1]) :
+                               std::filesystem::path("data/save"));
     } else if (cmd == "/rules") {
         rules_command(args);
     } else if (cmd == "/progress") {

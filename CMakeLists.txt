@@ -77,6 +77,13 @@ if(WIN32)
     target_sources(coctrpg_cli PRIVATE apps/console/input_windows.cc)
 else()
     target_sources(coctrpg_cli PRIVATE apps/console/input_posix.cc)
+    find_path(LIBEDIT_INCLUDE_DIR histedit.h)
+    find_library(LIBEDIT_LIBRARY NAMES edit)
+    if(NOT LIBEDIT_INCLUDE_DIR OR NOT LIBEDIT_LIBRARY)
+        message(FATAL_ERROR "Console input requires libedit (libedit-dev on Linux).")
+    endif()
+    target_include_directories(coctrpg_cli PRIVATE "${LIBEDIT_INCLUDE_DIR}")
+    target_link_libraries(coctrpg_cli PRIVATE "${LIBEDIT_LIBRARY}")
 endif()
 target_link_libraries(coctrpg_cli
     PRIVATE coctrpg_runtime nlohmann_json::nlohmann_json

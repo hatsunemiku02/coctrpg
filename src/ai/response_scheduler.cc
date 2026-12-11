@@ -316,4 +316,10 @@ bool ResponseScheduler::has_work() const {
     });
 }
 
+bool ResponseScheduler::has_unfinished(const std::string& participant_id,
+                                       GroupId group) const {
+    const auto found = impl_->entries.find({participant_id, group});
+    return found != impl_->entries.end() && found->second.unfinished;
+}
+
 }  // namespace coctrpg

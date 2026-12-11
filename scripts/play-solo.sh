@@ -27,12 +27,10 @@ fi
 
 cmake -S . -B build -DCOCTRPG_ENABLE_FTS5=ON
 cmake --build build -j 4
-{
-    printf '/card load resources/characters/lin-zhou.json\n'
-    if [[ "${1:-}" == "--local" ]]; then
-        for rule_file in resources/rules/*.md; do
-            printf '/rules load "%s"\n' "$rule_file"
-        done
-    fi
-    cat
-} | ./build/coctrpg_cli "${cli_args[@]}"
+cli_args+=(--command "/card load resources/characters/lin-zhou.json")
+if [[ "${1:-}" == "--local" ]]; then
+    for rule_file in resources/rules/*.md; do
+        cli_args+=(--command "/rules load \"$rule_file\"")
+    done
+fi
+exec ./build/coctrpg_cli "${cli_args[@]}"

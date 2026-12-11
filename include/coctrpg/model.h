@@ -35,6 +35,11 @@ struct WaitCondition {
     int max_wait_ms = 15000;
 };
 
+struct ToolResult {
+    ToolCall call;
+    std::string result;
+};
+
 struct ModelReply {
     std::string text;
     std::vector<ToolCall> tool_calls;
@@ -42,6 +47,7 @@ struct ModelReply {
     std::optional<std::uint64_t> completion_tokens;
     std::chrono::milliseconds elapsed{0};
     std::optional<WaitCondition> wait{};
+    std::vector<ToolResult> tool_results;
 };
 
 }  // namespace coctrpg

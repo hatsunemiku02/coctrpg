@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 
 namespace coctrpg {
@@ -72,6 +73,72 @@ void validate(const Json& value, const Json& spec) {
             validate(item, spec.at("items"));
         }
     }
+}
+
+std::string public_reply(const std::string& actor, const std::string& name,
+                         const Json& args, const Json& result) {
+    static const std::map<std::string, std::string> titles{
+        {"roll_dice", "掷骰"}, {"list_characters", "列出角色卡"},
+        {"create_character", "创建角色卡"}, {"change_character_value", "修改角色数值"},
+        {"set_character_items", "更新物品"}, {"set_character_tags", "更新状态标签"}
+    };
+    const auto title = titles.find(name);
+    std::ostringstream text;
+    text << "[AI " << (title == titles.end() ? name : title->second)
+         << "，发起者 " << actor << "]\n";
+    if (!result.at("ok").get<bool>()) {
+        text << "执行失败：" << result.at("error").get<std::string>();
+        return text.str();
+    }
+    const auto& data = result.at("data");
+    if (name == "roll_dice") {
+        const auto sides = args.at("sides").get<int>();
+        const auto modifier = args.at("modifier").get<int>();
+        text << "骰子：" << args.at("count").get<int>() << "D" << sides
+             << "（每颗范围 1～" << sides << "）\n骰点：";
+        for (std::size_t index = 0; index < data.at("rolls").size(); ++index) {
+            if (index != 0) {
+                text << "、";
+            }
+            text << data.at("rolls").at(index).get<int>();
+        }
+        text << "；修正：" << (modifier > 0 ? "+" : "") << modifier
+             << "；总值：" << data.at("total").get<std::int64_t>();
+    } else if (name == "list_characters") {
+        if (data.empty()) {
+            text << "没有可读取的角色卡。";
+        } else {
+            text << "可读取的角色卡：";
+            for (const auto& card : data) {
+                text << "\n- " << card.at("name").get<std::string>()
+                     << "（" << card.at("id").get<std::string>() << "）";
+            }
+        }
+    } else if (name == "create_character") {
+        text << "角色卡已创建：" << args.at("name").get<std::string>()
+             << "（" << data.at("id").get<std::string>() << "）";
+    } else if (name == "change_character_value") {
+        const auto delta = args.at("delta").get<int>();
+        text << data.at("id").get<std::string>() << "："
+             << data.at("field").get<std::string>() << " = " << data.at("value").get<int>()
+             << "（变化 " << (delta > 0 ? "+" : "") << delta << "）";
+    } else if (name == "set_character_items" || name == "set_character_tags") {
+        const auto& values = args.at(name == "set_character_items" ? "items" : "tags");
+        text << (name == "set_character_items" ? "物品已更新：" : "状态标签已更新：")
+             << data.at("id").get<std::string>() << "\n"
+             << (name == "set_character_items" ? "物品：" : "状态标签：");
+        if (values.empty()) {
+            text << "无";
+        } else {
+            for (std::size_t index = 0; index < values.size(); ++index) {
+                if (index != 0) {
+                    text << "、";
+                }
+                text << values.at(index).get<std::string>();
+            }
+        }
+    }
+    return text.str();
 }
 
 }  // namespace
@@ -172,8 +239,9 @@ std::string ToolRobot::execute(const ToolContext& context, const ToolCall& call)
     if (!private_result && !execution.reply) {
         execution.reply = chat_.send_message(
             participant_id_, context.group,
-            "[AI 工具 " + call.name + "，发起者 " + context.actor +
-                "，调用 " + call.id + "]\n" + execution.result);
+            public_reply(chat_.participant(context.actor).name, execution.name,
+                         Json::parse(execution.arguments, nullptr, false),
+                         Json::parse(execution.result)));
     }
     return execution.result;
 }

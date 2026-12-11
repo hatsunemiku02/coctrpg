@@ -4,11 +4,13 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 int main(int argc, char* argv[]) {
     try {
         bool local = false;
         std::filesystem::path config_path;
+        std::vector<std::string> startup_commands;
         for (int index = 1; index < argc; ++index) {
             const std::string argument = argv[index];
             if (argument == "--help" || argument == "-h") {
@@ -19,6 +21,8 @@ int main(int argc, char* argv[]) {
                 local = true;
             } else if (argument == "--config" && index + 1 < argc) {
                 config_path = argv[++index];
+            } else if (argument == "--command" && index + 1 < argc) {
+                startup_commands.emplace_back(argv[++index]);
             } else {
                 throw std::runtime_error("无效参数：" + argument);
             }
@@ -31,7 +35,7 @@ int main(int argc, char* argv[]) {
                               ? "config/local.json" : "config/example.json";
         }
         coctrpg::console::Console console(local, config_path);
-        console.run();
+        console.run(startup_commands);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "启动失败：" << error.what() << "\n";

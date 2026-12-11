@@ -211,10 +211,10 @@ std::string load_case_prompt(const std::filesystem::path& path,
         }
     }
     if (prompt_file.empty()) {
-        if (case_name != "start") {
+        if (case_name != "start" && case_name != "save") {
             throw std::runtime_error("未配置 case 提示词：" + case_name);
         }
-        prompt_file = "prompts/cases/start.txt";
+        prompt_file = "prompts/cases/" + case_name + ".txt";
     }
     auto prompt = read_text(resolve_path(resources, prompt_file));
     if (prompt.find_first_not_of(" \t\r\n") == std::string::npos) {

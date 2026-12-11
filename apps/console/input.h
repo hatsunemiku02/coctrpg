@@ -2,18 +2,29 @@
 
 #include <string>
 
+struct editline;
+
 namespace coctrpg::console {
 
 enum class InputStatus { waiting, line, ended };
 
-// 平台文件只负责限时读取输入；调度与命令处理共用一套实现。
+// 平台文件负责行编辑和异步输出后的重绘；调度与命令处理共用一套实现。
 class Input {
 public:
-    InputStatus read(std::string& line, int timeout_ms);
+    Input() = default;
+    ~Input();
+    Input(const Input&) = delete;
+    Input& operator=(const Input&) = delete;
+
+    InputStatus read(std::string& line, int timeout_ms, const std::string& prompt);
+    void print(const std::string& text, bool error = false);
 
 private:
     std::string buffer_;
+    std::string prompt_;
     bool ended_ = false;
+    bool active_ = false;
+    editline* editor_ = nullptr;
 };
 
 }  // namespace coctrpg::console

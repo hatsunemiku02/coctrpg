@@ -7,7 +7,14 @@
 
 namespace coctrpg::console {
 
-InputStatus Input::read(std::string& line, int timeout_ms) {
+Input::~Input() = default;
+
+InputStatus Input::read(std::string& line, int timeout_ms, const std::string& prompt) {
+    prompt_ = prompt;
+    if (!active_) {
+        std::cout << prompt_ << std::flush;
+        active_ = true;
+    }
     const auto handle = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode = 0;
     if (!GetConsoleMode(handle, &mode)) {
@@ -70,14 +77,29 @@ InputStatus Input::read(std::string& line, int timeout_ms) {
     if (newline != std::string::npos) {
         line = buffer_.substr(0, newline);
         buffer_.erase(0, newline + 1);
+        active_ = false;
         return InputStatus::line;
     }
     if (ended_ && !buffer_.empty()) {
         line = std::move(buffer_);
         buffer_.clear();
+        active_ = false;
         return InputStatus::line;
     }
     return ended_ ? InputStatus::ended : InputStatus::waiting;
+}
+
+void Input::print(const std::string& text, bool error) {
+    if (text.empty()) {
+        return;
+    }
+    if (active_) {
+        std::cout << '\n';
+    }
+    (error ? std::cerr : std::cout) << text << std::flush;
+    if (active_) {
+        std::cout << prompt_ << buffer_ << std::flush;
+    }
 }
 
 }  // namespace coctrpg::console

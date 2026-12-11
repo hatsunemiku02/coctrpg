@@ -36,6 +36,7 @@ public:
                  GroupId group, const std::string& extra_prompt = {});
     std::vector<ResponseEvent> poll(Clock::time_point now = Clock::now());
     bool has_work() const;
+    bool has_unfinished(const std::string& participant_id, GroupId group) const;
 
 private:
     struct Impl;
