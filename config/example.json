@@ -2,10 +2,15 @@
   "model": {
     "base_url": "https://ark.cn-beijing.volces.com/api/v3",
     "name": "",
-    "api_key_env": "ARK_API_KEY"
+    "api_key_env": "ARK_API_KEY",
+    "timeout_seconds": 60
+  },
+  "kp": {
+    "prompt_file": "prompts/kp.txt",
+    "scenario_file": "scenarios/intro.md"
   },
   "paths": {
-    "resources": "resources",
-    "data": "data"
+    "resources": "../resources",
+    "data": "../data"
   }
 }

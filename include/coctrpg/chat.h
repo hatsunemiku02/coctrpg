@@ -1,0 +1,86 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace coctrpg {
+
+using GroupId = std::uint64_t;
+
+enum class ParticipantType { human, ai };
+
+struct Participant {
+    std::string id;
+    std::string name;
+    ParticipantType type = ParticipantType::human;
+};
+
+struct ChatGroup {
+    GroupId id = 0;
+    std::string name;
+    std::vector<std::string> members;
+};
+
+struct ChatMessage {
+    std::uint64_t id = 0;
+    GroupId group_id = 0;
+    std::string sender_id;
+    std::string text;
+};
+
+enum class ChatOperation { create_group, read, write, manage_members, clear_history };
+
+// 通用授权接口，不包含游戏身份或模型逻辑。
+class ChatAuthorization {
+public:
+    virtual ~ChatAuthorization() = default;
+    virtual bool allows(const std::string& actor, ChatOperation operation,
+                        GroupId group) const = 0;
+    virtual void group_created(const std::string&, const ChatGroup&) {}
+    virtual void member_added(GroupId, const std::string&) {}
+    virtual void member_removed(GroupId, const std::string&) {}
+};
+
+// 通用本地聊天；权限实现由调用方注入，不理解 KP/PL。
+class Chat {
+public:
+    explicit Chat(ChatAuthorization& authorization);
+
+    // 参与者登记属于可信应用管理入口。
+    void add_participant(Participant participant);
+    const Participant& participant(const std::string& id) const;
+    std::vector<Participant> participants() const;
+
+    GroupId create_group(const std::string& actor, std::string name,
+                         std::vector<std::string> members);
+    ChatGroup group(const std::string& actor, GroupId id) const;
+    std::vector<ChatGroup> groups(const std::string& actor) const;
+    void add_member(const std::string& actor, GroupId group_id,
+                    const std::string& participant_id);
+    void remove_member(const std::string& actor, GroupId group_id,
+                       const std::string& participant_id);
+
+    ChatMessage send_message(const std::string& sender_id, GroupId group_id,
+                             std::string text);
+    std::vector<ChatMessage> messages(const std::string& actor, GroupId group_id) const;
+    void clear_messages(const std::string& actor, GroupId group_id);
+
+    // AI 可在发出模型请求前确认能否发送回复；实际操作仍再次检查。
+    void require_access(const std::string& actor, ChatOperation operation,
+                        GroupId group_id) const;
+
+private:
+    const ChatGroup& find_group(GroupId id) const;
+    bool is_member(GroupId group_id, const std::string& participant_id) const;
+
+    ChatAuthorization& authorization_;
+    std::map<std::string, Participant> participants_;
+    std::map<GroupId, ChatGroup> groups_;
+    std::map<GroupId, std::vector<ChatMessage>> messages_;
+    GroupId next_group_id_ = 1;
+    std::uint64_t next_message_id_ = 1;
+};
+
+}  // namespace coctrpg
