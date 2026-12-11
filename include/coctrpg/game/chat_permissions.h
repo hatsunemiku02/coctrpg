@@ -19,16 +19,23 @@ struct GroupAccess {
 
 class ChatPermissions : public ChatAuthorization {
 public:
+    ChatPermissions(const std::string& admin_id, const std::string& kp_id);
     void set_actions(const std::string& actor, ChatActions actions);
     void grant_group(const std::string& actor, GroupId group, GroupAccess access);
+    void revoke_participant(const std::string& actor);
 
     bool allows(const std::string& actor, ChatOperation operation,
                 GroupId group) const override;
+    bool allows_outside_group(const std::string& actor, ChatOperation operation,
+                              GroupId group) const override;
+    bool allows_deactivation(const std::string& actor, const std::string& id) const override;
     void group_created(const std::string& creator, const ChatGroup& group) override;
     void member_added(GroupId group, const std::string& member) override;
     void member_removed(GroupId group, const std::string& member) override;
 
 private:
+    const std::string& admin_id_;
+    const std::string& kp_id_;
     std::map<std::string, ChatActions> actions_;
     std::map<std::string, std::map<GroupId, GroupAccess>> groups_;
 };

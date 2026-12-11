@@ -5,6 +5,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 
 namespace coctrpg {
 
@@ -14,7 +15,10 @@ class ParticipantManager {
 public:
     explicit ParticipantManager(Chat& chat);
 
-    void add(Participant participant, GameRole role);
+    // 可信登记入口；Game 负责管理权限和默认授权。
+    void add(Participant participant, GameRole role,
+             std::optional<AgentConfig> config = std::nullopt);
+    void remove(const std::string& actor, const std::string& id);
     GameRole role(const std::string& id) const;
     void bind_agent(const std::string& id, AgentConfig config);
     ai::Agent& agent(const std::string& id) const;

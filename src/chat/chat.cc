@@ -22,10 +22,36 @@ Chat::Chat(ChatAuthorization& authorization) : authorization_(authorization) {}
 void Chat::add_participant(Participant participant) {
     require_text(participant.id, "参与者 ID");
     require_text(participant.name, "参与者名称");
+    if (!participant.active) {
+        throw std::invalid_argument("新参与者必须处于活动状态。");
+    }
     const auto id = participant.id;
     if (!participants_.emplace(id, std::move(participant)).second) {
         throw std::invalid_argument("参与者 ID 已存在：" + id);
     }
+}
+
+void Chat::require_active_participant(const std::string& id) const {
+    if (!participant(id).active) {
+        throw std::runtime_error("参与者已离开游戏：" + id);
+    }
+}
+
+void Chat::deactivate_participant(const std::string& actor, const std::string& id) {
+    require_access(actor, ChatOperation::manage_participants, 0);
+    require_active_participant(id);
+    if (!authorization_.allows_deactivation(actor, id)) {
+        throw std::runtime_error("没有移除此参与者的权限。");
+    }
+    for (auto& entry : groups_) {
+        auto& members = entry.second.members;
+        const auto found = std::find(members.begin(), members.end(), id);
+        if (found != members.end()) {
+            members.erase(found);
+            authorization_.member_removed(entry.first, id);
+        }
+    }
+    participants_.at(id).active = false;
 }
 
 const Participant& Chat::participant(const std::string& id) const {
@@ -39,7 +65,9 @@ const Participant& Chat::participant(const std::string& id) const {
 std::vector<Participant> Chat::participants() const {
     std::vector<Participant> result;
     for (const auto& entry : participants_) {
-        result.push_back(entry.second);
+        if (entry.second.active) {
+            result.push_back(entry.second);
+        }
     }
     return result;
 }
@@ -53,7 +81,7 @@ GroupId Chat::create_group(const std::string& actor, std::string name,
     }
     std::set<std::string> unique;
     for (const auto& member : members) {
-        participant(member);
+        require_active_participant(member);
         if (!unique.insert(member).second) {
             throw std::invalid_argument("群成员重复：" + member);
         }
@@ -82,10 +110,11 @@ ChatGroup Chat::group(const std::string& actor, GroupId id) const {
 }
 
 std::vector<ChatGroup> Chat::groups(const std::string& actor) const {
-    participant(actor);
+    require_active_participant(actor);
     std::vector<ChatGroup> result;
     for (const auto& entry : groups_) {
-        if (is_member(entry.first, actor) &&
+        if ((is_member(entry.first, actor) ||
+             authorization_.allows_outside_group(actor, ChatOperation::read, entry.first)) &&
             authorization_.allows(actor, ChatOperation::read, entry.first)) {
             result.push_back(entry.second);
         }
@@ -101,7 +130,7 @@ bool Chat::is_member(GroupId group_id, const std::string& participant_id) const 
 void Chat::add_member(const std::string& actor, GroupId group_id,
                       const std::string& participant_id) {
     require_access(actor, ChatOperation::manage_members, group_id);
-    participant(participant_id);
+    require_active_participant(participant_id);
     if (is_member(group_id, participant_id)) {
         throw std::invalid_argument("参与者已经在群中。");
     }
@@ -146,9 +175,14 @@ void Chat::clear_messages(const std::string& actor, GroupId group_id) {
 
 void Chat::require_access(const std::string& actor, ChatOperation operation,
                           GroupId group_id) const {
-    participant(actor);
-    if ((operation != ChatOperation::create_group && !is_member(group_id, actor)) ||
-        !authorization_.allows(actor, operation, group_id)) {
+    require_active_participant(actor);
+    const bool global = operation == ChatOperation::create_group ||
+                        operation == ChatOperation::manage_participants;
+    if (!global && !is_member(group_id, actor) &&
+        !authorization_.allows_outside_group(actor, operation, group_id)) {
+        throw std::runtime_error("没有执行此操作的权限。");
+    }
+    if (!authorization_.allows(actor, operation, group_id)) {
         throw std::runtime_error("没有执行此操作的权限。");
     }
 }

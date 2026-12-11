@@ -2,6 +2,9 @@
 
 namespace coctrpg {
 
+ChatPermissions::ChatPermissions(const std::string& admin_id, const std::string& kp_id)
+    : admin_id_(admin_id), kp_id_(kp_id) {}
+
 void ChatPermissions::set_actions(const std::string& actor, ChatActions actions) {
     actions_[actor] = actions;
 }
@@ -11,8 +14,16 @@ void ChatPermissions::grant_group(const std::string& actor, GroupId group,
     groups_[actor][group] = access;
 }
 
+void ChatPermissions::revoke_participant(const std::string& actor) {
+    actions_.erase(actor);
+    groups_.erase(actor);
+}
+
 bool ChatPermissions::allows(const std::string& actor, ChatOperation operation,
                              GroupId group) const {
+    if (!admin_id_.empty() && actor == admin_id_) {
+        return true;
+    }
     if (operation == ChatOperation::create_group ||
         operation == ChatOperation::clear_history) {
         const auto found = actions_.find(actor);
@@ -34,6 +45,16 @@ bool ChatPermissions::allows(const std::string& actor, ChatOperation operation,
         case ChatOperation::manage_members: return found->second.manage_members;
         default: return false;
     }
+}
+
+bool ChatPermissions::allows_outside_group(const std::string& actor, ChatOperation,
+                                          GroupId) const {
+    return !admin_id_.empty() && actor == admin_id_;
+}
+
+bool ChatPermissions::allows_deactivation(const std::string& actor,
+                                         const std::string& id) const {
+    return !admin_id_.empty() && actor == admin_id_ && id != admin_id_ && id != kp_id_;
 }
 
 void ChatPermissions::group_created(const std::string& creator, const ChatGroup& group) {

@@ -15,6 +15,7 @@ struct Participant {
     std::string id;
     std::string name;
     ParticipantType type = ParticipantType::human;
+    bool active = true;
 };
 
 struct ChatGroup {
@@ -30,7 +31,9 @@ struct ChatMessage {
     std::string text;
 };
 
-enum class ChatOperation { create_group, read, write, manage_members, clear_history };
+enum class ChatOperation {
+    create_group, read, write, manage_members, clear_history, manage_participants
+};
 
 // 通用授权接口，不包含游戏身份或模型逻辑。
 class ChatAuthorization {
@@ -38,6 +41,13 @@ public:
     virtual ~ChatAuthorization() = default;
     virtual bool allows(const std::string& actor, ChatOperation operation,
                         GroupId group) const = 0;
+    // 非成员访问是独立授权，默认拒绝；底层不理解管理员或游戏身份。
+    virtual bool allows_outside_group(const std::string&, ChatOperation, GroupId) const {
+        return false;
+    }
+    virtual bool allows_deactivation(const std::string& actor, const std::string&) const {
+        return allows(actor, ChatOperation::manage_participants, 0);
+    }
     virtual void group_created(const std::string&, const ChatGroup&) {}
     virtual void member_added(GroupId, const std::string&) {}
     virtual void member_removed(GroupId, const std::string&) {}
@@ -50,6 +60,8 @@ public:
 
     // 参与者登记属于可信应用管理入口。
     void add_participant(Participant participant);
+    // 撤销活动身份并退出所有群；保留身份资料供历史消息使用。
+    void deactivate_participant(const std::string& actor, const std::string& id);
     const Participant& participant(const std::string& id) const;
     std::vector<Participant> participants() const;
 
@@ -74,6 +86,7 @@ public:
 private:
     const ChatGroup& find_group(GroupId id) const;
     bool is_member(GroupId group_id, const std::string& participant_id) const;
+    void require_active_participant(const std::string& id) const;
 
     ChatAuthorization& authorization_;
     std::map<std::string, Participant> participants_;

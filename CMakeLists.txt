@@ -43,6 +43,7 @@ target_compile_features(coctrpg_runtime PUBLIC cxx_std_17)
 add_executable(coctrpg_cli
     apps/console/config.cc
     apps/console/main.cc
+    apps/console/console.cc
 )
 target_link_libraries(coctrpg_cli
     PRIVATE coctrpg_runtime nlohmann_json::nlohmann_json

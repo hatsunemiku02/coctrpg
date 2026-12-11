@@ -6,14 +6,37 @@
 #include "coctrpg/game/participant_manager.h"
 #include "coctrpg/tool_robot.h"
 
+#include <optional>
+
 namespace coctrpg {
 
-// 只装配模块；业务操作直接调用对应模块，不在此转发。
+struct GameConfig {
+    Participant kp{"kp", "KP", ParticipantType::human};
+    Participant pl{"player", "玩家", ParticipantType::human};
+    std::optional<AgentConfig> kp_agent;
+};
+
+// 装配模块，统一初始化和参与者管理；具体业务直接调用对应模块。
 class Game {
+private:
+    // 这些数据必须比引用它们的权限对象更早构造、更晚析构。
+    std::string admin_id_;
+    std::string kp_id_;
+    GroupId main_group_id_ = 0;
+
 public:
-    Game();
+    explicit Game(GameConfig config = {});
     Game(const Game&) = delete;
     Game& operator=(const Game&) = delete;
+
+    const std::string& admin_id() const { return admin_id_; }
+    const std::string& kp_id() const { return kp_id_; }
+    GroupId main_group_id() const { return main_group_id_; }
+
+    void add_participant(const std::string& actor, Participant participant, GameRole role,
+                         std::optional<AgentConfig> config = std::nullopt);
+    void remove_participant(const std::string& actor, const std::string& id);
+    void transfer_admin(const std::string& actor, const std::string& new_admin_id);
 
     // 声明顺序保证权限对象比依赖它们的模块更晚析构。
     ChatPermissions chat_permissions;
@@ -25,6 +48,10 @@ public:
     CombatTracker combat;
     ParticipantManager participants;
     ToolRobot tool_robot;
+
+private:
+    void require_admin(const std::string& actor) const;
+    void configure_defaults(const std::string& id, GameRole role);
 };
 
 }  // namespace coctrpg

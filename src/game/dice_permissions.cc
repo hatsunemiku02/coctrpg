@@ -2,6 +2,8 @@
 
 namespace coctrpg {
 
+DicePermissions::DicePermissions(const std::string& admin_id) : admin_id_(admin_id) {}
+
 void DicePermissions::set_allowed(const std::string& actor, bool allowed) {
     if (allowed) {
         allowed_.insert(actor);
@@ -11,7 +13,8 @@ void DicePermissions::set_allowed(const std::string& actor, bool allowed) {
 }
 
 bool DicePermissions::allows_roll(const std::string& actor) const {
-    return allowed_.find(actor) != allowed_.end();
+    return (!admin_id_.empty() && actor == admin_id_) ||
+           allowed_.find(actor) != allowed_.end();
 }
 
 }  // namespace coctrpg

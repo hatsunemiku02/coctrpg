@@ -2,6 +2,9 @@
 
 namespace coctrpg {
 
+CharacterPermissions::CharacterPermissions(const std::string& admin_id)
+    : admin_id_(admin_id) {}
+
 void CharacterPermissions::set_actions(const std::string& actor,
                                        CharacterActions actions) {
     actions_[actor] = actions;
@@ -13,11 +16,24 @@ void CharacterPermissions::grant_character(const std::string& actor,
     characters_[actor][id] = access;
 }
 
+void CharacterPermissions::revoke_participant(const std::string& actor) {
+    actions_.erase(actor);
+    characters_.erase(actor);
+}
+
 bool CharacterPermissions::allows(const std::string& actor, CharacterOperation operation,
                                   const std::string& character) const {
+    if (!admin_id_.empty() && actor == admin_id_) {
+        return true;
+    }
+    const auto actions = actions_.find(actor);
     if (operation == CharacterOperation::create) {
-        const auto found = actions_.find(actor);
-        return found != actions_.end() && found->second.create_characters;
+        return actions != actions_.end() && actions->second.create_characters;
+    }
+    if (actions != actions_.end() &&
+        (operation == CharacterOperation::read ? actions->second.read_all_characters
+                                               : actions->second.write_all_characters)) {
+        return true;
     }
     const auto member = characters_.find(actor);
     if (member == characters_.end()) {
@@ -32,6 +48,9 @@ bool CharacterPermissions::allows(const std::string& actor, CharacterOperation o
 }
 
 bool CharacterPermissions::allows_manage(const std::string& actor) const {
+    if (!admin_id_.empty() && actor == admin_id_) {
+        return true;
+    }
     const auto found = actions_.find(actor);
     return found != actions_.end() && found->second.manage_combat;
 }
