@@ -6,3 +6,5 @@
 /resources/rulebooks/
 /resources/rules/*
 !/resources/rules/.gitkeep
+/resources/scenario_originals/
+/resources/scenarios/wei-shui-zou-xiang/

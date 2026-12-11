@@ -6,6 +6,7 @@
 #include "coctrpg/game/material_permissions.h"
 #include "coctrpg/game/participant_manager.h"
 #include "coctrpg/game/progress_permissions.h"
+#include "coctrpg/material_retrievers.h"
 #include "coctrpg/tool_robot.h"
 
 #include <optional>
@@ -17,6 +18,9 @@ struct GameConfig {
     Participant pl{"player", "玩家", ParticipantType::human};
     std::optional<AgentConfig> kp_agent;
     std::vector<RuleSource> rules;
+    std::unique_ptr<MaterialRetriever> retriever = make_keyword_retriever();
+    std::vector<RuleSource> scenario;
+    std::unique_ptr<MaterialRetriever> scenario_retriever = make_keyword_retriever();
 };
 
 // 装配模块，统一初始化和参与者管理；具体业务直接调用对应模块。
@@ -46,12 +50,14 @@ public:
     CharacterPermissions character_permissions;
     DicePermissions dice_permissions;
     MaterialPermissions material_permissions;
+    MaterialPermissions scenario_permissions;
     Chat chat;
     ProgressPermissions progress_permissions;
     CharacterManager characters;
     DiceRoller dice;
     CombatTracker combat;
     Materials materials;
+    Materials scenario_materials;
     Progress progress;
     ToolRobot tool_robot;
     ParticipantManager participants;

@@ -101,8 +101,16 @@ std::vector<ToolDefinition> ToolRobot::definitions() const {
     };
     if (materials_) {
         result.push_back(
-            {"search_rules", "按关键词查公开规则原文。query 用空格分隔关键词，limit 为 1～5。"
+            {"search_rules", "用普通文本查询公开规则原文，可用空格分隔规则术语，limit 为 1～5。"
+                             "英文资料请使用英文规则术语；检索不保证跨语言或同义词匹配。"
                              "空结果表示未找到依据；引用 source/chapter/行号，不编造页码。",
+             schema({{"query", kString}, {"limit", kInteger}}, {"query", "limit"}).dump()});
+    }
+    if (scenario_) {
+        result.push_back(
+            {"search_scenario", "查询主持专用剧本原文，读取权限由游戏配置决定。"
+                                "中文使用至少三个字的名称或短语，以空格分隔，limit 为 1～5。"
+                                "命中仅供主持裁定，不向玩家展示隐藏原文；没有命中时换更具体的词。",
              schema({{"query", kString}, {"limit", kInteger}}, {"query", "limit"}).dump()});
     }
     if (progress_) {
@@ -156,7 +164,8 @@ std::string ToolRobot::execute(const ToolContext& context, const ToolCall& call)
     }
     auto& execution = found->second;
     // 检索和进度可能供 KP 私下裁定。结果仅作为 tool 消息返回，不向群公开。
-    const bool private_result = call.name == "search_rules" || call.name == "read_progress" ||
+    const bool private_result = call.name == "search_rules" || call.name == "search_scenario" ||
+                                call.name == "read_progress" ||
                                 call.name == "update_progress" || call.name == "remove_progress";
     if (!private_result && !execution.reply) {
         execution.reply = chat_.send_message(
@@ -214,10 +223,11 @@ std::string ToolRobot::execute_function(const ToolContext& context, const ToolCa
         const auto id = args.at("id").get<std::string>();
         characters_.set_tags(actor, id, args.at("tags").get<std::vector<std::string>>());
         result = {{"id", id}};
-    } else if (call.name == "search_rules") {
-        result = {{"sources", materials_->sources()}, {"excerpts", Json::array()}};
-        for (const auto& passage : materials_->search(args.at("query").get<std::string>(),
-                                                    args.at("limit").get<int>())) {
+    } else if (call.name == "search_rules" || call.name == "search_scenario") {
+        const auto* material = call.name == "search_rules" ? materials_ : scenario_;
+        result = {{"sources", material->sources(actor)}, {"excerpts", Json::array()}};
+        for (const auto& passage : material->search(actor, args.at("query").get<std::string>(),
+                                                   args.at("limit").get<int>())) {
             result["excerpts"].push_back(
                 {{"source", passage.source}, {"chapter", passage.chapter},
                  {"first_line", passage.first_line}, {"last_line", passage.last_line},
@@ -251,7 +261,7 @@ std::string ToolRobot::context(const std::string& actor, GroupId group) const {
     chat_.require_access(actor, ChatOperation::read, group);
     std::string result;
     if (materials_) {
-        result += "可检索的公开规则来源：" + Json(materials_->sources()).dump() +
+        result += "可检索的公开规则来源：" + Json(materials_->sources(actor)).dump() +
                   "。需要规则依据时使用 search_rules，空结果时说明未找到原文。\n";
     }
     if (progress_) {

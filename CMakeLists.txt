@@ -1,6 +1,22 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(coctrpg LANGUAGES CXX)
+project(coctrpg LANGUAGES C CXX)
+
+option(COCTRPG_ENABLE_FTS5 "Build the SQLite FTS5 rule retrieval backend" ON)
+
+if(COCTRPG_ENABLE_FTS5)
+    find_package(Threads REQUIRED)
+    add_library(coctrpg_sqlite STATIC third_party/sqlite/sqlite3.c)
+    target_include_directories(coctrpg_sqlite PUBLIC third_party/sqlite)
+    target_compile_definitions(coctrpg_sqlite PRIVATE
+        SQLITE_ENABLE_FTS5 SQLITE_OMIT_LOAD_EXTENSION
+    )
+    target_link_libraries(coctrpg_sqlite PRIVATE Threads::Threads)
+    if(UNIX)
+        target_link_libraries(coctrpg_sqlite PRIVATE m)
+    endif()
+    set_target_properties(coctrpg_sqlite PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
 
 find_package(CURL REQUIRED)
 find_package(nlohmann_json 3.11 QUIET)
@@ -27,6 +43,7 @@ add_library(coctrpg_runtime STATIC
     src/game/participant_manager.cc
     src/game/progress_permissions.cc
     src/materials/materials.cc
+    src/materials/keyword_retriever.cc
     src/robots/tool_robot.cc
     src/robots/function_tools.cc
     src/tools/character_manager.cc
@@ -34,6 +51,12 @@ add_library(coctrpg_runtime STATIC
     src/tools/dice_roller.cc
     src/tools/progress.cc
 )
+if(COCTRPG_ENABLE_FTS5)
+    target_sources(coctrpg_runtime PRIVATE src/materials/fts5_retriever.cc)
+    target_link_libraries(coctrpg_runtime PRIVATE coctrpg_sqlite)
+else()
+    target_sources(coctrpg_runtime PRIVATE src/materials/fts5_unavailable.cc)
+endif()
 
 target_include_directories(coctrpg_runtime
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"

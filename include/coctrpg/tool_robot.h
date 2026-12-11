@@ -25,7 +25,8 @@ class ToolRobot : public FunctionTools {
 public:
     ToolRobot(std::string participant_id, Chat& chat,
               CharacterManager& characters, DiceRoller& dice,
-              Materials* materials = nullptr, Progress* progress = nullptr);
+              Materials* materials = nullptr, Progress* progress = nullptr,
+              Materials* scenario = nullptr);
 
     const std::string& participant_id() const { return participant_id_; }
 
@@ -60,6 +61,7 @@ private:
     DiceRoller& dice_;
     Materials* materials_;
     Progress* progress_;
+    Materials* scenario_;
     std::map<std::uint64_t, Execution> executions_;
     std::map<std::tuple<std::string, GroupId, std::uint64_t, std::string>,
              FunctionExecution> function_executions_;

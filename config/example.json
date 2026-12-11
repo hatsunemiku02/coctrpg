@@ -9,6 +9,9 @@
     "max_requests": 8,
     "max_tool_calls": 16
   },
+  "retrieval": {
+    "backend": "fts5"
+  },
   "kp": {
     "prompt_file": "prompts/kp.txt",
     "scenario_file": "scenarios/intro.md"

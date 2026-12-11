@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "defaultActionId": "solo-local",
+  "actions": [
+    {
+      "id": "solo-local",
+      "name": "单人离线工具测试",
+      "command": "bash scripts/play-solo.sh --local",
+      "cwd": ".",
+      "background": true,
+      "source": "agent",
+      "readiness": {
+        "outputPatterns": ["CoC TRPG · 本地真人模式"],
+        "timeoutMs": 120000
+      },
+      "open": {
+        "type": "terminal"
+      }
+    }
+  ]
+}

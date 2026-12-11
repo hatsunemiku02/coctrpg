@@ -1,6 +1,8 @@
 #include "coctrpg/materials.h"
 
 #include <algorithm>
+#include <iterator>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -14,15 +16,6 @@ std::string trim(const std::string& text) {
            text.substr(begin, text.find_last_not_of(" \t\r\n") - begin + 1);
 }
 
-std::string lowercase(std::string text) {
-    for (auto& c : text) {
-        if (c >= 'A' && c <= 'Z') {
-            c = static_cast<char>(c - 'A' + 'a');
-        }
-    }
-    return text;
-}
-
 std::string excerpt(const std::string& text) {
     std::size_t end = std::min<std::size_t>(text.size(), 1800);
     // 不把 UTF-8 字符截成半个；截取内容仍是原文的连续前缀。
@@ -33,19 +26,7 @@ std::string excerpt(const std::string& text) {
     return text.substr(0, end);
 }
 
-}  // namespace
-
-Materials::Materials(MaterialAuthorization& authorization)
-    : authorization_(authorization) {}
-
-void Materials::load(const std::string& actor, RuleSource source) {
-    if (!authorization_.allows_load(actor)) {
-        throw std::runtime_error("没有加载规则资料的权限。");
-    }
-    if (trim(source.name).empty() || source.name.size() > 256 ||
-        trim(source.text).empty() || source.text.size() > 8 * 1024 * 1024) {
-        throw std::invalid_argument("规则资料需要非空来源和正文，单文件不超过 8 MiB。");
-    }
+std::vector<RuleExcerpt> parse(const RuleSource& source) {
     std::vector<RuleExcerpt> parsed;
     std::istringstream stream(source.text);
     std::string line;
@@ -101,17 +82,55 @@ void Materials::load(const std::string& actor, RuleSource source) {
         heading_only = heading;
     }
     flush();
-    // 解析成功后才替换同名来源，失败不会破坏旧资料。
+    return parsed;
+}
+
+}  // namespace
+
+Materials::Materials(MaterialAuthorization& authorization,
+                     std::unique_ptr<MaterialRetriever> retriever)
+    : authorization_(authorization), retriever_(std::move(retriever)) {
+    if (!retriever_) {
+        throw std::invalid_argument("规则检索后端不能为空。");
+    }
+    retriever_->replace({});  // 构造注入的后端与空资料保持一致。
+}
+
+void Materials::load(const std::string& actor, std::vector<RuleSource> sources) {
+    if (!authorization_.allows_load(actor)) {
+        throw std::runtime_error("没有加载规则资料的权限。");
+    }
+    if (sources.empty()) {
+        return;
+    }
+    std::set<std::string> names;
+    for (const auto& source : sources) {
+        if (trim(source.name).empty() || source.name.size() > 256 ||
+            trim(source.text).empty() || source.text.size() > 8 * 1024 * 1024) {
+            throw std::invalid_argument("规则资料需要非空来源和正文，单文件不超过 8 MiB。");
+        }
+        if (!names.insert(source.name).second) {
+            throw std::invalid_argument("同一批规则资料的来源不能重名：" + source.name);
+        }
+    }
     auto next = passages_;
     next.erase(std::remove_if(next.begin(), next.end(), [&](const RuleExcerpt& p) {
-        return p.source == source.name;
+        return names.count(p.source) != 0;
     }), next.end());
-    next.insert(next.end(), std::make_move_iterator(parsed.begin()),
-                std::make_move_iterator(parsed.end()));
+    for (const auto& source : sources) {
+        auto parsed = parse(source);
+        next.insert(next.end(), std::make_move_iterator(parsed.begin()),
+                    std::make_move_iterator(parsed.end()));
+    }
+    // 先更新索引；后端失败时旧原文不变，成功后的交换不会抛异常。
+    retriever_->replace(next);
     passages_.swap(next);
 }
 
-std::vector<std::string> Materials::sources() const {
+std::vector<std::string> Materials::sources(const std::string& actor) const {
+    if (!authorization_.allows_read(actor)) {
+        throw std::runtime_error("没有读取资料的权限。");
+    }
     std::vector<std::string> result;
     for (const auto& passage : passages_) {
         if (std::find(result.begin(), result.end(), passage.source) == result.end()) {
@@ -121,48 +140,36 @@ std::vector<std::string> Materials::sources() const {
     return result;
 }
 
-std::vector<RuleExcerpt> Materials::search(const std::string& query, int limit) const {
+std::vector<RuleExcerpt> Materials::search(const std::string& actor,
+                                         const std::string& query, int limit) const {
+    if (!authorization_.allows_read(actor)) {
+        throw std::runtime_error("没有读取资料的权限。");
+    }
     if (trim(query).empty() || query.size() > 256 || limit < 1 || limit > 5) {
         throw std::invalid_argument("检索词需为 1～256 字节，结果数量需为 1～5。");
     }
-    std::istringstream words(lowercase(query));
-    std::vector<std::string> terms;
-    std::string word;
-    while (words >> word) {
-        if (std::find(terms.begin(), terms.end(), word) == terms.end()) {
-            terms.push_back(word);
-        }
+    const auto matches = retriever_->search(query, limit);
+    if (matches.size() > static_cast<std::size_t>(limit)) {
+        throw std::runtime_error("规则检索后端返回的命中数量超过上限。");
     }
-    std::vector<std::pair<int, std::size_t>> matches;
-    for (std::size_t i = 0; i < passages_.size(); ++i) {
-        const auto text = lowercase(passages_[i].text);
-        const auto heading = lowercase(passages_[i].chapter);
-        int score = 0;
-        for (const auto& term : terms) {
-            score += text.find(term) != std::string::npos ? 1 : 0;
-            score += heading.find(term) != std::string::npos ? 3 : 0;
-        }
-        if (score > 0) {
-            matches.emplace_back(score, i);
-        }
-    }
-    std::stable_sort(matches.begin(), matches.end(), [](const auto& a, const auto& b) {
-        return a.first > b.first;
-    });
     std::vector<RuleExcerpt> result;
+    std::vector<std::size_t> seen;
     for (const auto& match : matches) {
-        if (result.size() == static_cast<std::size_t>(limit)) {
-            break;
+        if (match.passage_index >= passages_.size() ||
+            std::find(seen.begin(), seen.end(), match.passage_index) != seen.end()) {
+            throw std::runtime_error("规则检索后端返回了越界或重复的段落下标。");
         }
-        auto passage = passages_[match.second];
+        seen.push_back(match.passage_index);
+        auto passage = passages_[match.passage_index];
+        if (match.match_offset &&
+            (*match.match_offset >= passage.text.size() ||
+             (static_cast<unsigned char>(passage.text[*match.match_offset]) & 0xc0) == 0x80)) {
+            throw std::runtime_error("规则检索后端返回了无效的 UTF-8 命中位置。");
+        }
         // 长单行在命中处附近截取，以免命中词在被裁掉的尾部。
         if (passage.text.size() > 1800) {
-            const auto folded = lowercase(passage.text);
-            auto hit = std::string::npos;
-            for (const auto& term : terms) {
-                hit = std::min(hit, folded.find(term));
-            }
-            auto begin = hit == std::string::npos || hit < 300 ? 0 : hit - 300;
+            const auto hit = match.match_offset.value_or(0);
+            auto begin = hit < 300 ? 0 : hit - 300;
             while (begin > 0 &&
                    (static_cast<unsigned char>(passage.text[begin]) & 0xc0) == 0x80) {
                 --begin;

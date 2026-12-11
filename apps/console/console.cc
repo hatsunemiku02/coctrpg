@@ -124,7 +124,7 @@ void Console::print_help() {
         << "/card import JSON               向机器人发送角色卡 JSON\n"
         << "/card save ID 文件 | /card load 文件  JSON 保存/载入\n"
         << "/rules load 文件                加载 UTF-8 Markdown/txt（管理员，公开资料）\n"
-        << "/rules search \"关键词 关键词\"   检索原文与文件行号\n"
+        << "/rules search \"查询文本\"        检索原文与文件行号\n"
         << "/progress show                  查看当前群可见进度\n"
         << "/progress set ID 类型 范围 正文  保存事实（KP/管理员）\n"
         << "  类型：location|clue|npc|event|pending；范围：public|group|keeper\n"
@@ -148,7 +148,7 @@ Console::Console(bool local, const std::filesystem::path& config_path)
     std::cout << "CoC TRPG · " << (local ? "本地真人模式" : "AI KP 模式") << "\n"
               << "当前真人 " << actor_ << "，管理员 " << game_.admin_id()
               << "，当前群 " << group_ << "；/help 查看命令。\n"
-              << "已加载规则来源：" << game_.materials.sources().size() << "\n";
+              << "已加载规则来源：" << game_.materials.sources(actor_).size() << "\n";
 }
 
 void Console::run() {
@@ -399,19 +399,20 @@ bool Console::command(const std::vector<std::string>& args) {
 void Console::rules_command(const std::vector<std::string>& args) {
     require_size(args, 3, 3);
     if (args[1] == "load") {
-        game_.materials.load(actor_, {std::filesystem::path(args[2]).filename().string(),
-                                      read_file(args[2])});
+        game_.materials.load(actor_, {{std::filesystem::path(args[2]).filename().string(),
+                                       read_file(args[2])}});
         std::cout << "规则资料已加载；该资料可供全团检索。\n";
     } else if (args[1] == "search") {
         game_.chat.require_access(actor_, ChatOperation::read, group_);
-        const auto found = game_.materials.search(args[2]);
+        const auto found = game_.materials.search(actor_, args[2]);
         for (const auto& passage : found) {
             std::cout << passage.source << " / " << passage.chapter << " / 行 "
                       << passage.first_line << "–" << passage.last_line
                       << (passage.truncated ? "（节选）" : "") << "\n" << passage.text << "\n";
         }
         if (found.empty()) {
-            std::cout << "未找到规则原文；已加载来源：" << game_.materials.sources().size() << "\n";
+            std::cout << "未找到规则原文；已加载来源："
+                      << game_.materials.sources(actor_).size() << "\n";
         }
     } else {
         throw std::invalid_argument("未知规则操作，/help 查看用法。");

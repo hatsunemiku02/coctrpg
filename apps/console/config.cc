@@ -47,6 +47,36 @@ std::filesystem::path resolve_path(const std::filesystem::path& base,
     return (path.is_absolute() ? path : base / path).lexically_normal();
 }
 
+std::vector<RuleSource> read_sources(const std::filesystem::path& directory) {
+    std::vector<std::filesystem::path> files;
+    for (const auto& file : std::filesystem::recursive_directory_iterator(directory)) {
+        const auto extension = file.path().extension().string();
+        if (file.is_regular_file() && (extension == ".md" || extension == ".txt")) {
+            files.push_back(file.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    std::vector<RuleSource> sources;
+    for (const auto& file : files) {
+        sources.push_back({std::filesystem::relative(file, directory).generic_string(),
+                           read_text(file)});
+    }
+    return sources;
+}
+
+std::unique_ptr<MaterialRetriever> make_retriever(const std::string& backend) {
+    if (backend == "keyword") {
+        return make_keyword_retriever();
+    }
+    if (backend == "fts5") {
+        return make_fts5_retriever();
+    }
+    if (backend == "fts5_trigram") {
+        return make_fts5_retriever(Fts5Tokenization::trigram);
+    }
+    throw std::runtime_error("未知规则检索后端：" + backend);
+}
+
 }  // namespace
 
 GameConfig load_config(const std::filesystem::path& path) {
@@ -106,22 +136,30 @@ GameConfig load_config(const std::filesystem::path& path) {
         config.system_prompt += "\n\n当前场景资料：\n" + scenario;
     }
     GameConfig game;
+    if (document.contains("retrieval")) {
+        const auto& retrieval = object_field(document, "retrieval");
+        game.retriever = make_retriever(string_field(retrieval, "backend"));
+        if (retrieval.contains("scenario_backend")) {
+            game.scenario_retriever = make_retriever(string_field(retrieval, "scenario_backend"));
+        }
+    }
     game.kp.type = ParticipantType::ai;
     game.kp_agent = std::move(config);
     if (paths.contains("rules_directory")) {
         const auto directory = resolve_path(resources, string_field(paths, "rules_directory"));
-        std::vector<std::filesystem::path> files;
-        for (const auto& file : std::filesystem::recursive_directory_iterator(directory)) {
-            const auto extension = file.path().extension().string();
-            if (file.is_regular_file() && (extension == ".md" || extension == ".txt")) {
-                files.push_back(file.path());
-            }
+        game.rules = read_sources(directory);
+    }
+    if (kp.contains("scenario_directory")) {
+        const auto directory = resolve_path(resources, string_field(kp, "scenario_directory"));
+        game.scenario = read_sources(directory);
+        if (game.scenario.empty()) {
+            throw std::runtime_error("剧本检索目录没有 Markdown 或文本资料。");
         }
-        std::sort(files.begin(), files.end());
-        for (const auto& file : files) {
-            game.rules.push_back({std::filesystem::relative(file, directory).generic_string(),
-                                  read_text(file)});
-        }
+        game.kp_agent->system_prompt +=
+            "\n\n完整剧本通过 search_scenario 查询，仅你的主持身份有读取权限。"
+            "推进剧情前先查相关地点、人物与线索原文，不凭空补写隐藏真相。"
+            "中文查询使用至少三个字的短语，以空格分隔；两字词可连同上下文查询。"
+            "取得原文后只叙述调查员当前能感知的内容，不展示剧本原文或隐藏条目。";
     }
     return game;
 }
