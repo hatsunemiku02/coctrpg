@@ -22,6 +22,7 @@ struct ChatGroup {
     GroupId id = 0;
     std::string name;
     std::vector<std::string> members;
+    std::uint64_t history_version = 0;
 };
 
 struct ChatMessage {

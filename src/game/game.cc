@@ -38,7 +38,8 @@ Game::Game(GameConfig config)
       scenario_materials(scenario_permissions, std::move(config.scenario_retriever)),
       progress(progress_permissions),
       tool_robot("tools", chat, characters, dice, &materials, &progress, &scenario_materials),
-      participants(chat, &tool_robot) {
+      participants(chat, &tool_robot),
+      responses(chat, participants, config.response_schedule) {
     validate_participant(config.kp, config.kp_agent);
     if (config.pl.type != ParticipantType::human) {
         throw std::invalid_argument("首版游戏必须有一个真人 PL。");
@@ -58,6 +59,9 @@ Game::Game(GameConfig config)
                                       {kp_id_, pl_id, tool_robot.participant_id()});
     materials.load(admin_id_, std::move(config.rules));
     scenario_materials.load(admin_id_, std::move(config.scenario));
+    if (chat.participant(kp_id_).type == ParticipantType::ai) {
+        responses.watch(kp_id_);
+    }
 }
 
 void Game::require_admin(const std::string& actor) const {

@@ -188,8 +188,10 @@ ModelClient::ModelClient(ModelConfig config) : config_(std::move(config)) {
 }
 
 ModelReply ModelClient::complete(const std::vector<Message>& messages,
-                                const std::vector<ToolDefinition>& tools) const {
-    static CurlRuntime runtime;
+                                const std::vector<ToolDefinition>& tools,
+                                int max_output_tokens) const {
+    static const auto runtime = std::make_shared<CurlRuntime>();
+    const auto request_runtime = runtime;  // 后台 HTTP 在退出时仍持有全局初始化状态。
     CurlHandle handle(curl_easy_init(), curl_easy_cleanup);
     if (!handle) {
         throw std::runtime_error("无法创建 HTTP 请求。");
@@ -216,6 +218,9 @@ ModelReply ModelClient::complete(const std::vector<Message>& messages,
     }
     Json document{{"model", config_.name}, {"messages", std::move(request_messages)},
                   {"stream", false}};
+    if (max_output_tokens > 0) {
+        document["max_tokens"] = max_output_tokens;
+    }
     if (!tools.empty()) {
         document["tools"] = Json::array();
         for (const auto& tool : tools) {

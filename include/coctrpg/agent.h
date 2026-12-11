@@ -10,22 +10,35 @@ namespace coctrpg::ai {
 
 class ModelClient;
 
-// 固定 AI 身份；聊天历史来自 Chat，仅保留未完成轮次的模型协议。
+// 固定 AI 身份；每群独立维护摘要与未完成轮次。状态操作均在调用线程执行。
 class Agent {
 public:
     Agent(std::string participant_id, AgentConfig config, FunctionTools* tools = nullptr);
     ~Agent();
-    ModelReply respond(Chat& chat, GroupId group) const;
+    // 额外提示仅用于新轮次；未完成轮次重试沿用原提示，成功后释放。
+    ModelReply respond(Chat& chat, GroupId group,
+                       const std::string& extra_prompt = {}) const;
+    // 非阻塞推进一轮：只有 HTTP 使用后台线程，工具与聊天变更在调用线程执行。
+    std::optional<ModelReply> step(Chat& chat, GroupId group,
+                                   const std::string& extra_prompt = {}) const;
+    // 清空历史、移出群或撤销任务时丢弃旧轮次及摘要，不发布过时结果。
+    void cancel(GroupId group) const;
 
 private:
     struct Turn;
+    struct Session;
     std::string participant_id_;
     std::string system_prompt_;
-    std::unique_ptr<ModelClient> client_;
+    std::string context_;
+    std::shared_ptr<ModelClient> client_;
     FunctionTools* tools_;
     int max_requests_;
     int max_tool_calls_;
-    mutable std::map<GroupId, std::unique_ptr<Turn>> turns_;
+    int context_window_tokens_;
+    int max_output_tokens_;
+    int summary_tokens_;
+    int recent_messages_;
+    mutable std::map<GroupId, std::unique_ptr<Session>> sessions_;
 };
 
 }  // namespace coctrpg::ai

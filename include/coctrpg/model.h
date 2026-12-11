@@ -21,6 +21,18 @@ struct AgentConfig {
     std::string system_prompt;
     int max_requests = 8;
     int max_tool_calls = 16;
+    std::string context{};
+    int context_window_tokens = 65536;
+    int max_output_tokens = 2048;
+    int summary_tokens = 1024;
+    int recent_messages = 16;
+};
+
+// 下一次回应的等待条件；参与者 ID 属于当前群，不是角色卡 ID。
+struct WaitCondition {
+    std::vector<std::string> participants;
+    int quiet_ms = 2000;
+    int max_wait_ms = 15000;
 };
 
 struct ModelReply {
@@ -29,6 +41,7 @@ struct ModelReply {
     std::optional<std::uint64_t> prompt_tokens;
     std::optional<std::uint64_t> completion_tokens;
     std::chrono::milliseconds elapsed{0};
+    std::optional<WaitCondition> wait{};
 };
 
 }  // namespace coctrpg

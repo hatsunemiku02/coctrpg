@@ -19,7 +19,10 @@ public:
     void run();
 
 private:
-    void reply(const std::string& id);
+    void start();
+    void reply(const std::string& id, const std::string& extra_prompt = {});
+    bool poll_responses();
+    void wait_responses();
     void send(const std::string& text);
     std::optional<RobotReply> send_tool_command(const std::string& text);
     void tool_command(const std::string& text);
@@ -29,6 +32,7 @@ private:
     bool command(const std::vector<std::string>& args);
 
     Game game_;
+    std::filesystem::path config_path_;
     std::string actor_;
     GroupId group_;
 };

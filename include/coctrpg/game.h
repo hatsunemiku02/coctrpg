@@ -7,6 +7,7 @@
 #include "coctrpg/game/participant_manager.h"
 #include "coctrpg/game/progress_permissions.h"
 #include "coctrpg/material_retrievers.h"
+#include "coctrpg/response_scheduler.h"
 #include "coctrpg/tool_robot.h"
 
 #include <optional>
@@ -21,6 +22,7 @@ struct GameConfig {
     std::unique_ptr<MaterialRetriever> retriever = make_keyword_retriever();
     std::vector<RuleSource> scenario;
     std::unique_ptr<MaterialRetriever> scenario_retriever = make_keyword_retriever();
+    ResponseSchedule response_schedule{};
 };
 
 // 装配模块，统一初始化和参与者管理；具体业务直接调用对应模块。
@@ -61,6 +63,7 @@ public:
     Progress progress;
     ToolRobot tool_robot;
     ParticipantManager participants;
+    ResponseScheduler responses;
 
 private:
     void require_admin(const std::string& actor) const;

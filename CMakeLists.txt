@@ -3,9 +3,9 @@ cmake_minimum_required(VERSION 3.16)
 project(coctrpg LANGUAGES C CXX)
 
 option(COCTRPG_ENABLE_FTS5 "Build the SQLite FTS5 rule retrieval backend" ON)
+find_package(Threads REQUIRED)
 
 if(COCTRPG_ENABLE_FTS5)
-    find_package(Threads REQUIRED)
     add_library(coctrpg_sqlite STATIC third_party/sqlite/sqlite3.c)
     target_include_directories(coctrpg_sqlite PUBLIC third_party/sqlite)
     target_compile_definitions(coctrpg_sqlite PRIVATE
@@ -35,6 +35,7 @@ endif()
 add_library(coctrpg_runtime STATIC
     src/ai/agent.cc
     src/ai/model_client.cc
+    src/ai/response_scheduler.cc
     src/chat/chat.cc
     src/game/character_permissions.cc
     src/game/chat_permissions.cc
@@ -63,7 +64,7 @@ target_include_directories(coctrpg_runtime
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_link_libraries(coctrpg_runtime
-    PRIVATE CURL::libcurl nlohmann_json::nlohmann_json
+    PRIVATE CURL::libcurl nlohmann_json::nlohmann_json Threads::Threads
 )
 target_compile_features(coctrpg_runtime PUBLIC cxx_std_17)
 
@@ -72,6 +73,11 @@ add_executable(coctrpg_cli
     apps/console/main.cc
     apps/console/console.cc
 )
+if(WIN32)
+    target_sources(coctrpg_cli PRIVATE apps/console/input_windows.cc)
+else()
+    target_sources(coctrpg_cli PRIVATE apps/console/input_posix.cc)
+endif()
 target_link_libraries(coctrpg_cli
     PRIVATE coctrpg_runtime nlohmann_json::nlohmann_json
 )

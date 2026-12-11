@@ -12,6 +12,8 @@ struct CharacterCard {
     std::map<std::string, int> values;
     std::vector<std::string> items;
     std::vector<std::string> tags;
+    // 玩家提供的职业、经历与人物关系；不包含剧本隐藏资料。
+    std::string background{};
 };
 
 enum class CharacterOperation { create, read, write };

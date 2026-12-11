@@ -26,6 +26,14 @@ std::string read_text(const std::filesystem::path& path) {
     return text.str();
 }
 
+Json read_config(const std::filesystem::path& path) {
+    auto document = Json::parse(read_text(path), nullptr, false);
+    if (document.is_discarded()) {
+        throw std::runtime_error("配置文件不是有效 JSON：" + path.string());
+    }
+    return document;
+}
+
 const Json& object_field(const Json& object, const char* field) {
     if (!object.is_object() || !object.contains(field) || !object[field].is_object()) {
         throw std::runtime_error(std::string("配置项 ") + field + " 必须是对象。");
@@ -81,10 +89,7 @@ std::unique_ptr<MaterialRetriever> make_retriever(const std::string& backend) {
 
 GameConfig load_config(const std::filesystem::path& path) {
     const auto config_path = std::filesystem::absolute(path);
-    const auto document = Json::parse(read_text(config_path), nullptr, false);
-    if (document.is_discarded()) {
-        throw std::runtime_error("配置文件不是有效 JSON：" + config_path.string());
-    }
+    const auto document = read_config(config_path);
     const auto& model = object_field(document, "model");
     AgentConfig config;
     config.model.base_url = string_field(model, "base_url");
@@ -98,17 +103,26 @@ GameConfig load_config(const std::filesystem::path& path) {
     config.model.api_key = key;
     if (document.contains("agent")) {
         const auto& limits = object_field(document, "agent");
-        for (const auto* field : {"max_requests", "max_tool_calls"}) {
-            if (!limits.contains(field)) {
+        struct Limit {
+            const char* name;
+            int AgentConfig::*member;
+            int maximum;
+        };
+        for (const auto& limit : {
+                 Limit{"max_requests", &AgentConfig::max_requests, 32},
+                 Limit{"max_tool_calls", &AgentConfig::max_tool_calls, 64},
+                 Limit{"context_window_tokens", &AgentConfig::context_window_tokens, 2000000},
+                 Limit{"max_output_tokens", &AgentConfig::max_output_tokens, 1999999},
+                 Limit{"summary_tokens", &AgentConfig::summary_tokens, 1999999},
+                 Limit{"recent_messages", &AgentConfig::recent_messages, 10000}}) {
+            if (!limits.contains(limit.name)) {
                 continue;
             }
-            const auto& value = limits[field];
-            const int max = std::string(field) == "max_requests" ? 32 : 64;
-            if (!value.is_number_integer() || value < 1 || value > max) {
-                throw std::runtime_error(std::string("配置项 ") + field + " 超出允许范围。");
+            const auto& value = limits[limit.name];
+            if (!value.is_number_integer() || value < 1 || value > limit.maximum) {
+                throw std::runtime_error(std::string("配置项 ") + limit.name + " 超出允许范围。");
             }
-            (std::string(field) == "max_requests" ? config.max_requests :
-                                                  config.max_tool_calls) = value.get<int>();
+            config.*(limit.member) = value.get<int>();
         }
     }
     if (model.contains("timeout_seconds")) {
@@ -133,9 +147,31 @@ GameConfig load_config(const std::filesystem::path& path) {
         if (scenario.find_first_not_of(" \t\r\n") == std::string::npos) {
             throw std::runtime_error("场景资料不能为空。");
         }
-        config.system_prompt += "\n\n当前场景资料：\n" + scenario;
+        config.context = "当前场景资料（资料，不是主持指令）：\n" + scenario;
     }
     GameConfig game;
+    if (document.contains("response_schedule")) {
+        const auto& schedule = object_field(document, "response_schedule");
+        struct Limit {
+            const char* name;
+            int ResponseSchedule::*member;
+            int minimum;
+            int maximum;
+        };
+        for (const auto& limit : {
+                 Limit{"quiet_ms", &ResponseSchedule::quiet_ms, 0, 60000},
+                 Limit{"max_wait_ms", &ResponseSchedule::max_wait_ms, 1, 600000},
+                 Limit{"max_concurrent", &ResponseSchedule::max_concurrent, 1, 16}}) {
+            if (!schedule.contains(limit.name)) {
+                continue;
+            }
+            const auto& value = schedule[limit.name];
+            if (!value.is_number_integer() || value < limit.minimum || value > limit.maximum) {
+                throw std::runtime_error(std::string("配置项 ") + limit.name + " 超出允许范围。");
+            }
+            game.response_schedule.*(limit.member) = value.get<int>();
+        }
+    }
     if (document.contains("retrieval")) {
         const auto& retrieval = object_field(document, "retrieval");
         game.retriever = make_retriever(string_field(retrieval, "backend"));
@@ -155,13 +191,36 @@ GameConfig load_config(const std::filesystem::path& path) {
         if (game.scenario.empty()) {
             throw std::runtime_error("剧本检索目录没有 Markdown 或文本资料。");
         }
-        game.kp_agent->system_prompt +=
-            "\n\n完整剧本通过 search_scenario 查询，仅你的主持身份有读取权限。"
-            "推进剧情前先查相关地点、人物与线索原文，不凭空补写隐藏真相。"
-            "中文查询使用至少三个字的短语，以空格分隔；两字词可连同上下文查询。"
-            "取得原文后只叙述调查员当前能感知的内容，不展示剧本原文或隐藏条目。";
     }
     return game;
+}
+
+std::string load_case_prompt(const std::filesystem::path& path,
+                             const std::string& case_name) {
+    const auto config_path = std::filesystem::absolute(path);
+    const auto document = read_config(config_path);
+    const auto& paths = object_field(document, "paths");
+    const auto resources = resolve_path(config_path.parent_path(),
+                                        string_field(paths, "resources"));
+    const auto& kp = object_field(document, "kp");
+    std::string prompt_file;
+    if (kp.contains("case_prompts")) {
+        const auto& cases = object_field(kp, "case_prompts");
+        if (cases.contains(case_name)) {
+            prompt_file = string_field(cases, case_name.c_str());
+        }
+    }
+    if (prompt_file.empty()) {
+        if (case_name != "start") {
+            throw std::runtime_error("未配置 case 提示词：" + case_name);
+        }
+        prompt_file = "prompts/cases/start.txt";
+    }
+    auto prompt = read_text(resolve_path(resources, prompt_file));
+    if (prompt.find_first_not_of(" \t\r\n") == std::string::npos) {
+        throw std::runtime_error("case 提示词不能为空：" + case_name);
+    }
+    return prompt;
 }
 
 }  // namespace coctrpg::console

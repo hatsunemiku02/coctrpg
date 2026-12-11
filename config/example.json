@@ -7,13 +7,25 @@
   },
   "agent": {
     "max_requests": 8,
-    "max_tool_calls": 16
+    "max_tool_calls": 16,
+    "context_window_tokens": 65536,
+    "max_output_tokens": 2048,
+    "summary_tokens": 1024,
+    "recent_messages": 16
+  },
+  "response_schedule": {
+    "quiet_ms": 2000,
+    "max_wait_ms": 15000,
+    "max_concurrent": 1
   },
   "retrieval": {
     "backend": "fts5"
   },
   "kp": {
     "prompt_file": "prompts/kp.txt",
+    "case_prompts": {
+      "start": "prompts/cases/start.txt"
+    },
     "scenario_file": "scenarios/intro.md"
   },
   "paths": {

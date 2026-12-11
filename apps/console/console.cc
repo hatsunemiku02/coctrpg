@@ -1,6 +1,7 @@
 #include "console.h"
 
 #include "config.h"
+#include "input.h"
 
 #include <algorithm>
 #include <charconv>
@@ -9,6 +10,7 @@
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace coctrpg::console {
@@ -113,7 +115,9 @@ void Console::print_help() {
         << "/use 群ID                       切换当前群\n"
         << "/invite ID | /remove ID         当前群成员管理（创建者或管理员）\n"
         << "/history                        读取当前群历史\n"
-        << "/reply [AI的ID]                 请求指定 AI 回应，默认 kp\n"
+        << "/start                          管理员请 AI KP 导入角色并开始主持\n"
+        << "/reply [AI的ID] [case名称]      请求 AI 回应，指定 case 仅管理员可用\n"
+        << "/wait                           等待已积累和排队的 AI 回复完成\n"
         << "/reset                          清空当前群历史\n"
         << "/roll 数量 面数 [修正项]        向群内工具机器人请求真实掷骰\n"
         << "/card create ID 名称 [字段=值 ...]  创建角色卡\n"
@@ -133,7 +137,12 @@ void Console::print_help() {
         << "/combat start 角色卡ID ...      按给定顺序开始战斗\n"
         << "/combat show | next | stop      查看/推进/结束战斗\n"
         << "/help | /quit                   帮助/退出\n\n"
-        << "普通文字发送到当前群；群内有 AI KP 时，默认请求它回应。\n"
+        << "AI KP 模式先用 /start，由 KP 根据角色与剧本安排单人或多人导入。\n"
+        << "/start 按需加载开场 case；/reply kp case名称 加载其他已配置 case。\n"
+        << "case 只用于本轮，失败重试沿用原提示，成功后普通聊天不再加载。\n"
+        << "普通文字由调度器积累；AI 决定等谁发言，收齐并安静后再回应。\n"
+        << "@AI的ID 或 /reply 强制触发；请求排队，等待模型时仍可输入。\n"
+        << "/wait 可用于脚本同步观察；/quit 立即退出并丢弃未完成回复。\n"
         << "/roll 和 /card 作为聊天消息发送，机器人以发起者权限执行并回复。\n"
         << "主群默认有工具机器人 tools；其他群可用 /invite tools 邀请。\n"
         << "工具命令不自动请求 AI，执行后可用 /reply 让 AI 读取结果。\n"
@@ -143,18 +152,38 @@ void Console::print_help() {
 
 Console::Console(bool local, const std::filesystem::path& config_path)
     : game_(game_config(local, config_path)),
+      config_path_(std::filesystem::absolute(config_path)),
       actor_(game_.admin_id()),
       group_(game_.main_group_id()) {
     std::cout << "CoC TRPG · " << (local ? "本地真人模式" : "AI KP 模式") << "\n"
               << "当前真人 " << actor_ << "，管理员 " << game_.admin_id()
               << "，当前群 " << group_ << "；/help 查看命令。\n"
               << "已加载规则来源：" << game_.materials.sources(actor_).size() << "\n";
+    if (!local) {
+        std::cout << "准备好角色卡后，管理员输入 /start，由 AI KP 先开场。\n";
+    }
 }
 
 void Console::run() {
+    Input terminal;
     std::string line;
-    while (std::cout << actor_ << "@" << group_ << "> " << std::flush,
-           std::getline(std::cin, line)) {
+    bool prompt = true;
+    for (;;) {
+        if (poll_responses()) {
+            prompt = true;
+        }
+        if (prompt) {
+            std::cout << actor_ << "@" << group_ << "> " << std::flush;
+            prompt = false;
+        }
+        const auto status = terminal.read(line, 20);
+        if (status == InputStatus::ended) {
+            break;
+        }
+        if (status == InputStatus::waiting) {
+            continue;
+        }
+        prompt = true;
         const auto input = trim(line);
         if (input.empty()) {
             continue;
@@ -179,53 +208,107 @@ void Console::run() {
     std::cout << "\n已退出。聊天历史与战斗记录仅保存在内存中。\n";
 }
 
-void Console::reply(const std::string& id) {
+void Console::start() {
+    if (actor_ != game_.admin_id()) {
+        throw std::runtime_error("只有真人管理员可以开始跑团。");
+    }
+    const auto& kp = game_.chat.participant(game_.kp_id());
+    if (kp.type != ParticipantType::ai) {
+        throw std::runtime_error("当前 KP 是真人，请由 KP 直接开始对话。");
+    }
+    game_.chat.require_access(actor_, ChatOperation::write, group_);
+    game_.chat.require_access(kp.id, ChatOperation::read, group_);
+    game_.chat.require_access(kp.id, ChatOperation::write, group_);
+    game_.chat.require_access(game_.tool_robot.participant_id(), ChatOperation::read, group_);
+    game_.chat.require_access(game_.tool_robot.participant_id(), ChatOperation::write, group_);
     const auto history = game_.chat.messages(actor_, group_);
-    const auto last = history.empty() ? 0 : history.back().id;
-    const auto print_tools = [&] {
-        for (const auto& message : game_.chat.messages(actor_, group_)) {
-            if (message.id > last &&
+    if (std::any_of(history.begin(), history.end(), [&](const ChatMessage& message) {
+            return message.sender_id == kp.id;
+        })) {
+        std::cout << "KP 已开始主持，请直接描述行动；需要继续回应可用 /reply。\n";
+        return;
+    }
+    // 开始指令作为聊天记录提供轮次锚点；失败重试复用原指令与工具结果。
+    std::string extra_prompt;
+    if (std::none_of(history.begin(), history.end(), [](const ChatMessage& message) {
+            return message.text == "/start";
+        })) {
+        extra_prompt = load_case_prompt(config_path_, "start");
+        game_.chat.send_message(actor_, group_, "/start");
+    }
+    std::cout << "请 AI KP 读取角色与剧本，安排导入并开始主持。\n";
+    try {
+        reply(kp.id, extra_prompt);
+    } catch (const std::exception& error) {
+        std::cerr << "AI 开场失败：" << error.what()
+                  << "\n开始指令与已执行结果仍保留；可用 /start 或 /reply 重试。\n";
+    }
+}
+
+void Console::reply(const std::string& id, const std::string& extra_prompt) {
+    game_.responses.request(actor_, id, group_, extra_prompt);
+    std::cout << "AI 回复请求已排队（群 " << group_ << "，" << id << "）。\n";
+}
+
+bool Console::poll_responses() {
+    std::map<GroupId, std::uint64_t> before;
+    for (const auto& group : game_.chat.groups(actor_)) {
+        const auto history = game_.chat.messages(actor_, group.id);
+        before[group.id] = history.empty() ? 0 : history.back().id;
+    }
+    const auto events = game_.responses.poll();
+    bool printed = false;
+    for (const auto& group : before) {
+        for (const auto& message : game_.chat.messages(actor_, group.first)) {
+            if (message.id > group.second &&
                 game_.chat.participant(message.sender_id).type == ParticipantType::robot) {
-                std::cout << game_.chat.participant(message.sender_id).name << "：\n"
+                std::cout << "\n[群 " << group.first << "] "
+                          << game_.chat.participant(message.sender_id).name << "：\n"
                           << message.text << "\n";
+                printed = true;
             }
         }
-    };
-    ModelReply result;
-    try {
-        result = game_.participants.agent(id).respond(game_.chat, group_);
-    } catch (...) {
-        print_tools();
-        throw;
     }
-    print_tools();
-    std::cout << game_.chat.participant(id).name << "：\n" << result.text << "\n"
-              << "[耗时 " << result.elapsed.count() << " ms";
-    if (result.prompt_tokens) {
-        std::cout << "，输入 " << *result.prompt_tokens << " token";
+    for (const auto& event : events) {
+        // 切换身份后仍须检查读取权限，避免异步显示绕过群权限。
+        if (!before.count(event.group)) {
+            continue;
+        }
+        printed = true;
+        if (!event.error.empty()) {
+            std::cerr << "AI 回应失败（群 " << event.group << "，"
+                      << event.participant_id << "）：" << event.error
+                      << "\n已执行结果保留；可用 /start 或 /reply 重试。\n";
+            continue;
+        }
+        std::cout << "\n[群 " << event.group << "] "
+                  << game_.chat.participant(event.participant_id).name << "：\n"
+                  << (event.reply.text.empty() ? "（本轮继续等待）" : event.reply.text)
+                  << "\n[耗时 " << event.reply.elapsed.count() << " ms";
+        if (event.reply.prompt_tokens) {
+            std::cout << "，输入 " << *event.reply.prompt_tokens << " token";
+        }
+        if (event.reply.completion_tokens) {
+            std::cout << "，输出 " << *event.reply.completion_tokens << " token";
+        }
+        std::cout << "]\n";
     }
-    if (result.completion_tokens) {
-        std::cout << "，输出 " << *result.completion_tokens << " token";
-    }
-    std::cout << "]\n";
+    return printed;
+}
+
+void Console::wait_responses() {
+    do {
+        poll_responses();
+        if (!game_.responses.has_work()) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (true);
 }
 
 void Console::send(const std::string& text) {
     game_.chat.send_message(actor_, group_, text);
     std::cout << "消息已发送。\n";
-    // 控制台根据当前群选择是否调用 KP 的 AI 回应接口。
-    const auto group = game_.chat.group(actor_, group_);
-    for (const auto& id : group.members) {
-        if (id == game_.kp_id() && game_.chat.participant(id).type == ParticipantType::ai) {
-            try {
-                reply(id);
-            } catch (const std::exception& error) {
-                std::cerr << "AI 回应失败：" << error.what()
-                          << "\n已发送的消息仍保留；可用 /reply 重新请求回应。\n";
-            }
-            break;
-        }
-    }
 }
 
 std::optional<RobotReply> Console::send_tool_command(const std::string& text) {
@@ -375,15 +458,28 @@ bool Console::command(const std::vector<std::string>& args) {
                       << game_.chat.participant(message.sender_id).name << "："
                       << message.text << "\n";
         }
+    } else if (cmd == "/start") {
+        require_size(args, 1, 1);
+        start();
     } else if (cmd == "/reply") {
-        require_size(args, 1, 2);
+        require_size(args, 1, 3);
         // 发起者也必须能读目标群，避免通过显示 AI 回复绕过读取权限。
         game_.chat.group(actor_, group_);
-        reply(args.size() == 2 ? args[1] : game_.kp_id());
+        std::string extra_prompt;
+        if (args.size() == 3) {
+            if (actor_ != game_.admin_id()) {
+                throw std::runtime_error("只有真人管理员可以指定 case 提示词。");
+            }
+            extra_prompt = load_case_prompt(config_path_, args[2]);
+        }
+        reply(args.size() >= 2 ? args[1] : game_.kp_id(), extra_prompt);
     } else if (cmd == "/reset") {
         require_size(args, 1, 1);
         game_.chat.clear_messages(actor_, group_);
         std::cout << "当前群历史已清空，AI 提示词、场景资料与已保存进度保留。\n";
+    } else if (cmd == "/wait") {
+        require_size(args, 1, 1);
+        wait_responses();
     } else if (cmd == "/rules") {
         rules_command(args);
     } else if (cmd == "/progress") {

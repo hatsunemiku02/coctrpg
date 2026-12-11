@@ -7,6 +7,9 @@
 
 namespace coctrpg::ai {
 
+// 包括已取消但尚未结束的后台请求，供调度器约束实际并行数量。
+int pending_requests();
+
 struct Message {
     std::string role;
     std::string content;
@@ -18,7 +21,8 @@ class ModelClient {
 public:
     explicit ModelClient(ModelConfig config);
     ModelReply complete(const std::vector<Message>& messages,
-                        const std::vector<ToolDefinition>& tools = {}) const;
+                        const std::vector<ToolDefinition>& tools = {},
+                        int max_output_tokens = 0) const;
 
 private:
     ModelConfig config_;

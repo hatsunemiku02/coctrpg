@@ -170,6 +170,11 @@ std::vector<ChatMessage> Chat::messages(const std::string& actor,
 void Chat::clear_messages(const std::string& actor, GroupId group_id) {
     require_access(actor, ChatOperation::clear_history, group_id);
     require_access(actor, ChatOperation::write, group_id);
+    auto& version = groups_.at(group_id).history_version;
+    if (version == std::numeric_limits<std::uint64_t>::max()) {
+        throw std::overflow_error("聊天历史版本已用尽。");
+    }
+    ++version;
     messages_.at(group_id).clear();
 }
 

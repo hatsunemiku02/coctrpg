@@ -89,7 +89,8 @@ std::string CharacterManager::save(const std::string& actor, const std::string& 
     require_access(actor, CharacterOperation::read, id);
     const auto& card = find(id);
     return Json{{"id", card.id}, {"name", card.name}, {"values", card.values},
-                {"items", card.items}, {"tags", card.tags}}.dump(2);
+                {"items", card.items}, {"tags", card.tags},
+                {"background", card.background}}.dump(2);
 }
 
 std::string CharacterManager::load(const std::string& actor, const std::string& json) {
@@ -104,6 +105,12 @@ std::string CharacterManager::load(const std::string& actor, const std::string& 
     CharacterCard card;
     card.id = document["id"].get<std::string>();
     card.name = document["name"].get<std::string>();
+    if (document.contains("background")) {
+        if (!document["background"].is_string()) {
+            throw std::invalid_argument("角色背景 background 必须是字符串。");
+        }
+        card.background = document["background"].get<std::string>();
+    }
     for (auto entry = document["values"].begin(); entry != document["values"].end();
          ++entry) {
         card.values.emplace(entry.key(), integer_value(entry.value()));
