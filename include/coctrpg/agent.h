@@ -24,6 +24,7 @@ public:
                                    const std::string& extra_prompt = {}) const;
     // 清空历史、移出群或撤销任务时丢弃旧轮次及摘要，不发布过时结果。
     void cancel(GroupId group) const;
+    bool waiting_for_tool(GroupId group) const;
     nlohmann::json save_state() const;
     void restore_state(const nlohmann::json& state, const Chat& chat);
 

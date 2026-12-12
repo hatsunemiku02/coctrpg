@@ -6,6 +6,7 @@
 #include "coctrpg/game/material_permissions.h"
 #include "coctrpg/game/participant_manager.h"
 #include "coctrpg/game/progress_permissions.h"
+#include "coctrpg/game/retrieval_approvals.h"
 #include "coctrpg/material_retrievers.h"
 #include "coctrpg/response_scheduler.h"
 #include "coctrpg/tool_robot.h"
@@ -23,6 +24,7 @@ struct GameConfig {
     std::unique_ptr<MaterialRetriever> retriever = make_keyword_retriever();
     std::vector<RuleSource> scenario;
     std::unique_ptr<MaterialRetriever> scenario_retriever = make_keyword_retriever();
+    std::filesystem::path scenario_library;
     ResponseSchedule response_schedule{};
 };
 
@@ -63,8 +65,9 @@ public:
     DiceRoller dice;
     CombatTracker combat;
     Materials materials;
-    Materials scenario_materials;
+    ScenarioLibrary scenario_materials;
     Progress progress;
+    RetrievalApprovals retrieval_approvals;
     ToolRobot tool_robot;
     ParticipantManager participants;
     ResponseScheduler responses;

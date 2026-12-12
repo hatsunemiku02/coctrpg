@@ -281,8 +281,17 @@ std::vector<ResponseEvent> ResponseScheduler::poll(Clock::time_point now) {
             events.push_back({key.first, key.second, {}, error.what()});
         }
     };
+    const auto active = [&] {
+        return std::count_if(impl_->entries.begin(), impl_->entries.end(), [&](const auto& item) {
+            return item.second.running &&
+                !impl_->participants.agent(item.first.first).waiting_for_tool(item.first.second);
+        });
+    };
     for (auto& item : impl_->entries) {
         if (item.second.running) {
+            if (impl_->participants.agent(item.first.first).waiting_for_tool(item.first.second) &&
+                std::max(static_cast<int>(active()), ai::pending_requests()) >=
+                    impl_->schedule.max_concurrent) continue;
             advance(item.first, item.second);
         }
     }
@@ -290,7 +299,8 @@ std::vector<ResponseEvent> ResponseScheduler::poll(Clock::time_point now) {
     std::vector<Impl::Key> queue;
     for (auto& item : impl_->entries) {
         auto& entry = item.second;
-        running += entry.running ? 1 : 0;
+        running += entry.running &&
+            !impl_->participants.agent(item.first.first).waiting_for_tool(item.first.second) ? 1 : 0;
         if (impl_->ready(entry, groups.at(item.first), now)) {
             if (entry.order == 0) {
                 entry.order = impl_->next_order++;
@@ -324,14 +334,18 @@ std::vector<ResponseEvent> ResponseScheduler::poll(Clock::time_point now) {
         entry.running = true;
         entry.unfinished = true;
         advance(key, entry);
-        running += entry.running ? 1 : 0;
+        running += entry.running &&
+            !impl_->participants.agent(key.first).waiting_for_tool(key.second) ? 1 : 0;
     }
     return events;
 }
 
 bool ResponseScheduler::has_work() const {
-    return std::any_of(impl_->entries.begin(), impl_->entries.end(), [](const auto& item) {
+    return std::any_of(impl_->entries.begin(), impl_->entries.end(), [this](const auto& item) {
         const auto& entry = item.second;
+        if (entry.running &&
+            impl_->participants.agent(item.first.first).waiting_for_tool(item.first.second))
+            return false;
         return entry.running || (!entry.failed && (entry.pending || entry.forced));
     });
 }

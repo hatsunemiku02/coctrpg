@@ -37,9 +37,11 @@ Game::Game(GameConfig config)
       combat(character_permissions, characters, config.records),
       materials(material_permissions, std::move(config.retriever), config.records),
       scenario_materials(scenario_permissions, std::move(config.scenario_retriever),
-                         config.records, "scenario"),
+                         config.records),
       progress(progress_permissions, config.records),
-      tool_robot("tools", chat, characters, dice, &materials, &progress, &scenario_materials),
+      retrieval_approvals(admin_id_, chat),
+      tool_robot("tools", chat, characters, dice, &materials, &progress, &scenario_materials,
+                 &retrieval_approvals),
       participants(chat, &tool_robot),
       responses(chat, participants, config.response_schedule) {
     validate_participant(config.kp, config.kp_agent);
@@ -60,7 +62,9 @@ Game::Game(GameConfig config)
     main_group_id_ = chat.create_group(admin_id_, "主群",
                                       {kp_id_, pl_id, tool_robot.participant_id()});
     materials.load(admin_id_, std::move(config.rules));
-    scenario_materials.load(admin_id_, std::move(config.scenario));
+    if (!config.scenario_library.empty())
+        scenario_materials.load_file(admin_id_, config.scenario_library);
+    else scenario_materials.load(admin_id_, config.scenario);
     if (chat.participant(kp_id_).type == ParticipantType::ai) {
         responses.watch(kp_id_);
     }

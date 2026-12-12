@@ -151,6 +151,7 @@ struct Agent::Turn {
     int tool_count = 0;
     bool has_usage = false;
     bool finished = false;
+    bool waiting_for_tool = false;
     std::future<ModelReply> pending;
     std::uint64_t summarizing_until = 0;
     ModelReply result;
@@ -205,10 +206,22 @@ Agent::Agent(std::string participant_id, AgentConfig config, FunctionTools* tool
     }
 }
 
-Agent::~Agent() = default;
+Agent::~Agent() {
+    if (tools_) for (const auto& item : sessions_)
+        if (item.second->turn)
+            tools_->cancel({participant_id_, item.first, item.second->turn->anchor});
+}
+
+bool Agent::waiting_for_tool(GroupId group) const {
+    const auto found = sessions_.find(group);
+    return found != sessions_.end() && found->second->turn &&
+           found->second->turn->waiting_for_tool;
+}
 
 void Agent::cancel(GroupId group) const {
     if (sessions_.count(group)) {
+        if (tools_ && sessions_.at(group)->turn)
+            tools_->cancel({participant_id_, group, sessions_.at(group)->turn->anchor});
         record(records_, "agent_cancelled", {{"actor", participant_id_}, {"group", group}});
     }
     sessions_.erase(group);
@@ -221,6 +234,8 @@ ModelReply Agent::respond(Chat& chat, GroupId group,
         if (result) {
             return std::move(*result);
         }
+        if (waiting_for_tool(group))
+            throw std::runtime_error("工具正在等待外部审批，请通过 step 非阻塞续接。");
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 }
@@ -242,6 +257,8 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
     }
     auto& session_ptr = sessions_[group_id];
     if (!session_ptr || session_ptr->history_version != group.history_version) {
+        if (session_ptr && session_ptr->turn && tools_)
+            tools_->cancel({participant_id_, group_id, session_ptr->turn->anchor});
         session_ptr = std::make_unique<Session>();
         session_ptr->history_version = group.history_version;
     }
@@ -326,8 +343,13 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         chat.require_access(participant_id_, ChatOperation::read, group_id);
         const auto& call = turn.calls[turn.next_call];
         const auto result = tools_->execute({participant_id_, group_id, turn.anchor}, call);
-        turn.protocol.push_back({"tool", result, {}, call.id});
-        turn.result.tool_results.push_back({call, result});
+        if (!result) {
+            turn.waiting_for_tool = true;
+            return std::nullopt;
+        }
+        turn.waiting_for_tool = false;
+        turn.protocol.push_back({"tool", *result, {}, call.id});
+        turn.result.tool_results.push_back({call, *result});
         ++turn.next_call;
     }
     if (turn.finished) {
@@ -337,6 +359,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         auto result = std::move(turn.result);
         record(records_, "turn_finished", {{"text", result.text},
                {"wait", result.wait ? Json(*result.wait) : Json{}}});
+        if (tools_) tools_->cancel({participant_id_, group_id, turn.anchor});
         session.turn.reset();
         return result;
     }

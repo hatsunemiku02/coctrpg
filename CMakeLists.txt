@@ -44,7 +44,9 @@ add_library(coctrpg_runtime STATIC
     src/game/game.cc
     src/game/participant_manager.cc
     src/game/progress_permissions.cc
+    src/game/retrieval_approvals.cc
     src/materials/materials.cc
+    src/materials/scenario_library.cc
     src/materials/keyword_retriever.cc
     src/robots/tool_robot.cc
     src/robots/function_tools.cc
@@ -90,6 +92,10 @@ endif()
 target_link_libraries(coctrpg_cli
     PRIVATE coctrpg_runtime nlohmann_json::nlohmann_json
 )
+
+add_executable(coctrpg_scenario apps/scenario/main.cc)
+target_link_libraries(coctrpg_scenario PRIVATE coctrpg_runtime)
+set_target_properties(coctrpg_scenario PROPERTIES CXX_EXTENSIONS OFF)
 
 set_target_properties(coctrpg_runtime coctrpg_cli PROPERTIES
     CXX_EXTENSIONS OFF

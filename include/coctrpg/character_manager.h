@@ -9,6 +9,7 @@
 namespace coctrpg {
 
 struct CharacterCard {
+    // 角色卡的唯一标识，与聊天参与者 ID 分开。
     std::string id;
     std::string name;
     std::map<std::string, int> values;

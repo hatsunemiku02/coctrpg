@@ -144,6 +144,24 @@ void print_combat(const CombatState& combat) {
               << combat.order.at(combat.turn) << "\n";
 }
 
+void print_approval(std::ostream& output, const nlohmann::json& request) {
+    const auto& preview = request.at("preview");
+    const auto scope = preview.at("scope").get<std::string>();
+    output << "\n[检索审批 #" << request.at("id") << "，群 " << request.at("group") << "] "
+           << (scope == "full" ? "完整剧本" : scope == "chapter" ? "整章" : "相邻小节")
+           << "，范围：";
+    bool first = true;
+    for (const auto& title : preview.at("range")) {
+        output << (first ? "" : "、") << title.get<std::string>();
+        first = false;
+    }
+    output << "，共 " << preview.at("total_chars") << " 字，本次发送 "
+           << preview.at("sent_chars") << " 字。\n原因："
+           << preview.at("reason").get<std::string>() << "\n"
+           << "/approve " << request.at("id") << " 同意，/reject " << request.at("id")
+           << " 拒绝；等待时不会调用模型。\n";
+}
+
 }  // namespace
 
 void Console::print_help() {
@@ -166,6 +184,8 @@ void Console::print_help() {
         << "/start                          管理员请 AI KP 导入角色并开始主持\n"
         << "/reply [AI的ID] [case名称]      请求 AI 回应，指定 case 仅管理员可用\n"
         << "/wait                           等待已积累和排队的 AI 回复完成\n"
+        << "/approvals                      查看剧本扩大读取申请（管理员）\n"
+        << "/approve [编号] | /reject [编号]  批准/拒绝；只有一项时可省略编号\n"
         << "/save [目录]                    自动整理进度并保存完整游戏（管理员）\n"
         << "  默认目录 data/save；自动等待完成，无需另输 /reply 或 /wait。\n"
         << "/load [目录]                    恢复完整游戏，默认 data/save（管理员）\n"
@@ -327,6 +347,8 @@ void Console::save(const std::filesystem::path& directory) {
         const auto prompt = load_case_prompt(config_path_, "save");
         std::cout << "正在等待已有回复并整理存档，请稍候……\n";
         wait_responses();
+        if (!game_->retrieval_approvals.pending(actor_).empty())
+            throw std::runtime_error("AI 正在等待检索审批，请先 /approve 或 /reject，再 /save。");
         if (game_->responses.has_unfinished(kp.id, group_)) {
             // 失败轮次先沿用原 case 续接，不能用保存提示覆盖旧任务。
             reply(kp.id);
@@ -383,6 +405,8 @@ void Console::save(const std::filesystem::path& directory) {
 void Console::load(const std::filesystem::path& directory) {
     if (actor_ != game_->admin_id()) throw std::runtime_error("只有真人管理员可以加载存档。");
     if (game_->responses.has_work()) throw std::runtime_error("请先 /wait 完成已有 AI 回复。");
+    if (!game_->retrieval_approvals.pending(actor_).empty())
+        throw std::runtime_error("请先批准或拒绝已有检索申请，再加载存档。");
     const auto state = nlohmann::json::parse(read_file((directory / "game.json").string()));
     std::unique_ptr<Game> candidate;
     {
@@ -397,6 +421,7 @@ void Console::load(const std::filesystem::path& directory) {
     game_.swap(candidate);
     actor_ = actor;
     group_ = group;
+    shown_approvals_.clear();
     {
         Recorder::Scope scope({{"operation", "replaced_game_teardown"}});
         candidate.reset();
@@ -414,6 +439,13 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
     auto events = game_->responses.poll();
     std::ostringstream output;
     std::ostringstream errors;
+    if (actor_ == game_->admin_id()) {
+        for (const auto& request : game_->retrieval_approvals.pending(actor_)) {
+            const auto id = request.at("id").get<std::uint64_t>();
+            if (!shown_approvals_.insert(id).second) continue;
+            print_approval(output, request);
+        }
+    }
     for (const auto& group : before) {
         for (const auto& message : game_->chat.messages(actor_, group.first)) {
             if (message.id > group.second &&
@@ -646,6 +678,22 @@ bool Console::command(const std::vector<std::string>& args) {
     } else if (cmd == "/wait") {
         require_size(args, 1, 1);
         wait_responses();
+    } else if (cmd == "/approvals" || cmd == "/approve" || cmd == "/reject") {
+        require_size(args, 1, cmd == "/approvals" ? 1 : 2);
+        const auto pending = game_->retrieval_approvals.pending(actor_);
+        if (cmd == "/approvals") {
+            if (pending.empty()) std::cout << "没有待处理的剧本检索审批。\n";
+            for (const auto& item : pending) print_approval(std::cout, item);
+        } else {
+            if (pending.empty()) throw std::runtime_error("没有待处理的检索审批。");
+            if (args.size() == 1 && pending.size() != 1)
+                throw std::runtime_error("有多项申请，请用 /approvals 查看并指定编号。");
+            const auto id = args.size() == 2 ? number<std::uint64_t>(args[1]) :
+                            pending.front().at("id").get<std::uint64_t>();
+            game_->retrieval_approvals.decide(actor_, id, cmd == "/approve");
+            std::cout << (cmd == "/approve" ? "已批准，AI 将从原工具调用继续。\n" :
+                                           "已拒绝，AI 将收到拒绝结果。\n");
+        }
     } else if (cmd == "/save") {
         require_size(args, 1, 2);
         save(args.size() == 2 ? std::filesystem::path(args[1]) :

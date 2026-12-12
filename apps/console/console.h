@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <set>
 #include <vector>
 
 namespace coctrpg::console {
@@ -41,6 +42,7 @@ private:
     std::filesystem::path config_path_;
     std::string actor_;
     GroupId group_;
+    std::set<std::uint64_t> shown_approvals_;
 };
 
 }  // namespace coctrpg::console

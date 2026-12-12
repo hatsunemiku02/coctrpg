@@ -53,14 +53,25 @@ int number(const std::string& text) {
 
 ToolRobot::ToolRobot(std::string participant_id, Chat& chat,
                      CharacterManager& characters, DiceRoller& dice,
-                     Materials* materials, Progress* progress, Materials* scenario)
+                     Materials* materials, Progress* progress, ScenarioLibrary* scenario,
+                     FunctionApprovals* approvals)
     : participant_id_(std::move(participant_id)),
       chat_(chat),
       characters_(characters),
       dice_(dice),
       materials_(materials),
       progress_(progress),
-      scenario_(scenario) {}
+      scenario_(scenario), approvals_(approvals) {}
+
+void ToolRobot::cancel(const ToolContext& context) {
+    if (approvals_) approvals_->cancel(context);
+    for (auto i = function_executions_.begin(); i != function_executions_.end();) {
+        if (std::get<0>(i->first) == context.actor && std::get<1>(i->first) == context.group &&
+            std::get<2>(i->first) == context.turn && i->second.result.empty())
+            i = function_executions_.erase(i);
+        else ++i;
+    }
+}
 
 std::optional<RobotReply> ToolRobot::handle(GroupId group_id,
                                            std::uint64_t message_id) {
@@ -214,6 +225,7 @@ nlohmann::json ToolRobot::save_state() const {
     }
     for (const auto& item : function_executions_) {
         const auto& e = item.second;
+        state::require(!e.result.empty(), "有待审批的检索，请先批准或拒绝再保存。");
         functions.push_back({{"actor", std::get<0>(item.first)}, {"group", std::get<1>(item.first)},
             {"turn", std::get<2>(item.first)}, {"id", std::get<3>(item.first)},
             {"name", e.name}, {"arguments", e.arguments}, {"result", e.result},
@@ -236,7 +248,7 @@ void ToolRobot::restore_state(const nlohmann::json& value) {
     }
     for (const auto& item : value.at("functions")) {
         FunctionExecution e{item.at("name").get<std::string>(), item.at("arguments").get<std::string>(),
-                            item.at("result").get<std::string>(), std::nullopt};
+                            item.at("result").get<std::string>(), std::nullopt, {}};
         if (!item.at("reply").is_null()) e.reply = item.at("reply").get<ChatMessage>();
         const auto result = nlohmann::json::parse(e.result);
         state::require(result.is_object() && result.at("ok").is_boolean());

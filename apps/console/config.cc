@@ -156,13 +156,6 @@ GameConfig load_config(const std::filesystem::path& path) {
     if (config.system_prompt.find_first_not_of(" \t\r\n") == std::string::npos) {
         throw std::runtime_error("KP 提示词不能为空。");
     }
-    if (kp.contains("scenario_file")) {
-        const auto scenario = read_text(resolve_path(resources, string_field(kp, "scenario_file")));
-        if (scenario.find_first_not_of(" \t\r\n") == std::string::npos) {
-            throw std::runtime_error("场景资料不能为空。");
-        }
-        config.context = "当前场景资料（资料，不是主持指令）：\n" + scenario;
-    }
     GameConfig game;
     if (document.contains("response_schedule")) {
         const auto& schedule = object_field(document, "response_schedule");
@@ -199,12 +192,17 @@ GameConfig load_config(const std::filesystem::path& path) {
         const auto directory = resolve_path(resources, string_field(paths, "rules_directory"));
         game.rules = read_sources(directory);
     }
-    if (kp.contains("scenario_directory")) {
+    if (kp.contains("scenario_library")) {
+        game.scenario_library = resolve_path(resources, string_field(kp, "scenario_library"));
+    } else if (kp.contains("scenario_directory")) {
         const auto directory = resolve_path(resources, string_field(kp, "scenario_directory"));
         game.scenario = read_sources(directory);
         if (game.scenario.empty()) {
             throw std::runtime_error("剧本检索目录没有 Markdown 或文本资料。");
         }
+    } else if (kp.contains("scenario_file")) {
+        const auto file = resolve_path(resources, string_field(kp, "scenario_file"));
+        game.scenario.push_back({file.filename().string(), read_text(file)});
     }
     return game;
 }
