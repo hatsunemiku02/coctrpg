@@ -1,7 +1,7 @@
 #include "coctrpg/response_scheduler.h"
 
 #include "coctrpg/game/participant_manager.h"
-#include "ai/model_client.h"
+#include "coctrpg/model_client.h"
 #include "state.h"
 
 #include <algorithm>

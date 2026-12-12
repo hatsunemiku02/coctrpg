@@ -1,0 +1,39 @@
+{
+  "model": {
+    "backend": "ollama",
+    "base_url": "http://127.0.0.1:11434/v1",
+    "name": "qwen3.6:35b",
+    "reasoning_effort": "high",
+    "timeout_seconds": 180
+  },
+  "agent": {
+    "max_requests": 8,
+    "max_tool_calls": 16,
+    "context_window_tokens": 32768,
+    "max_output_tokens": 4096,
+    "summary_tokens": 4096,
+    "recent_messages": 16
+  },
+  "response_schedule": {
+    "quiet_ms": 2000,
+    "max_wait_ms": 15000,
+    "max_concurrent": 1
+  },
+  "retrieval": {
+    "backend": "fts5",
+    "scenario_backend": "fts5_trigram"
+  },
+  "kp": {
+    "prompt_file": "prompts/kp.txt",
+    "case_prompts": {
+      "start": "prompts/cases/start.txt"
+    },
+    "scenario_file": "scenarios/wei-shui-zou-xiang/keeper-brief.md",
+    "scenario_directory": "scenarios/wei-shui-zou-xiang/chapters"
+  },
+  "paths": {
+    "resources": "../resources",
+    "rules_directory": "rules",
+    "data": "../data"
+  }
+}

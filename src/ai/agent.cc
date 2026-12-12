@@ -1,6 +1,6 @@
 #include "coctrpg/agent.h"
 
-#include "ai/model_client.h"
+#include "coctrpg/model_client.h"
 #include "state.h"
 
 #include <nlohmann/json.hpp>
@@ -38,6 +38,9 @@ Message chat_message(const Chat& chat, const std::string& self,
 // 以序列化字节数作为保守 token 估计，覆盖中文、转义和工具协议。
 std::size_t cost(const Message& message) {
     Json entry{{"role", message.role}, {"content", message.content}};
+    if (!message.reasoning.empty()) {
+        entry["reasoning"] = message.reasoning;
+    }
     if (!message.tool_call_id.empty()) {
         entry["tool_call_id"] = message.tool_call_id;
     }
@@ -180,7 +183,7 @@ Agent::Agent(std::string participant_id, AgentConfig config, FunctionTools* tool
     : participant_id_(std::move(participant_id)),
       system_prompt_(std::move(config.system_prompt)),
       context_(std::move(config.context)),
-      client_(std::make_shared<ModelClient>(std::move(config.model), records)),
+      client_(ModelClient::create(std::move(config.model), records)),
       records_(std::move(records)),
       tools_(tools),
       max_requests_(config.max_requests),
@@ -329,7 +332,8 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
                     throw std::runtime_error("本轮工具调用达到上限，本批未执行；/reset 后可开启新轮次。");
                 }
                 turn.tool_count += static_cast<int>(reply.tool_calls.size());
-                turn.protocol.push_back({"assistant", reply.text, reply.tool_calls});
+                turn.protocol.push_back(
+                    {"assistant", reply.text, reply.tool_calls, {}, std::move(reply.reasoning)});
                 turn.calls = std::move(reply.tool_calls);
                 turn.next_call = 0;
             }

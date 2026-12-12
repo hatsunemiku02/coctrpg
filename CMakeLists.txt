@@ -36,6 +36,10 @@ add_library(coctrpg_runtime STATIC
     src/record/record.cc
     src/ai/agent.cc
     src/ai/model_client.cc
+    src/ai/model_client_factory.cc
+    src/ai/chat_completions.cc
+    src/ai/ollama_model_client.cc
+    src/ai/openai_model_client.cc
     src/ai/response_scheduler.cc
     src/chat/chat.cc
     src/game/character_permissions.cc

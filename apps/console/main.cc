@@ -31,8 +31,7 @@ int main(int argc, char* argv[]) {
             throw std::invalid_argument("--local 与 --config 不能同时使用。");
         }
         if (config_path.empty()) {
-            config_path = std::filesystem::exists("config/local.json")
-                              ? "config/local.json" : "config/example.json";
+            config_path = "config/ollama.json";
         }
         coctrpg::console::Console console(local, config_path);
         console.run(startup_commands);

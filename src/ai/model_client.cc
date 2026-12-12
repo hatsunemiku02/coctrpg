@@ -1,4 +1,4 @@
-#include "ai/model_client.h"
+#include "coctrpg/model_client.h"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
@@ -7,7 +7,6 @@
 #include <atomic>
 #include <limits>
 #include <memory>
-#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -85,87 +84,6 @@ std::string redact_key(std::string text, const std::string& key) {
     return text.substr(0, 500);
 }
 
-std::optional<std::uint64_t> token_count(const Json& usage, const char* field) {
-    if (!usage.is_object() || !usage.contains(field)) {
-        return std::nullopt;
-    }
-    const auto& value = usage[field];
-    if (value.is_number_unsigned()) {
-        return value.get<std::uint64_t>();
-    }
-    if (value.is_number_integer() && value.get<std::int64_t>() >= 0) {
-        return static_cast<std::uint64_t>(value.get<std::int64_t>());
-    }
-    return std::nullopt;
-}
-
-ModelReply parse_reply(const Json& response) {
-    if (response.is_discarded()) {
-        throw std::runtime_error("模型响应不是有效 JSON。");
-    }
-    if (!response.is_object() || !response.contains("choices") ||
-        !response["choices"].is_array() || response["choices"].empty()) {
-        throw std::runtime_error("模型响应缺少有效的 choices。");
-    }
-    const auto& choice = response["choices"][0];
-    if (!choice.is_object() || !choice.contains("message") ||
-        !choice["message"].is_object()) {
-        throw std::runtime_error("模型响应缺少有效的 message。");
-    }
-    const auto& message = choice["message"];
-    if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) {
-        const auto reason = choice["finish_reason"].get<std::string>();
-        if (reason == "length") {
-            throw std::runtime_error("模型回复被长度上限截断，未保存 AI 回复。");
-        }
-        if (reason == "content_filter") {
-            throw std::runtime_error("模型服务未提供本轮回复（content_filter）。");
-        }
-    }
-    ModelReply reply;
-    if (message.contains("tool_calls") && !message["tool_calls"].is_null()) {
-        if (!message["tool_calls"].is_array()) {
-            throw std::runtime_error("模型 tool_calls 必须是数组。");
-        }
-        std::set<std::string> ids;
-        for (const auto& call : message["tool_calls"]) {
-            if (!call.is_object() || !call.contains("id") || !call["id"].is_string() ||
-                call["id"].get_ref<const std::string&>().empty() ||
-                call.value("type", Json{}) != "function" ||
-                !call.contains("function") || !call["function"].is_object()) {
-                throw std::runtime_error("模型工具请求缺少有效的 id/type/function。");
-            }
-            const auto& function = call["function"];
-            if (!function.contains("name") || !function["name"].is_string() ||
-                function["name"].get_ref<const std::string&>().empty() ||
-                !function.contains("arguments") || !function["arguments"].is_string()) {
-                throw std::runtime_error("模型工具请求缺少有效的 name/arguments。");
-            }
-            const auto id = call["id"].get<std::string>();
-            if (!ids.insert(id).second) {
-                throw std::runtime_error("同批模型工具请求的 id 重复。");
-            }
-            reply.tool_calls.push_back({id, function["name"].get<std::string>(),
-                                       function["arguments"].get<std::string>()});
-        }
-    }
-    if (message.contains("content") && message["content"].is_string()) {
-        reply.text = message["content"].get<std::string>();
-    } else if (reply.tool_calls.empty() ||
-               (message.contains("content") && !message["content"].is_null())) {
-        throw std::runtime_error("模型响应缺少文字回复。");
-    }
-    if (reply.tool_calls.empty() &&
-        reply.text.find_first_not_of(" \t\r\n") == std::string::npos) {
-        throw std::runtime_error("模型返回了空回复。");
-    }
-    if (response.contains("usage")) {
-        reply.prompt_tokens = token_count(response["usage"], "prompt_tokens");
-        reply.completion_tokens = token_count(response["usage"], "completion_tokens");
-    }
-    return reply;
-}
-
 }  // namespace
 
 ModelClient::ModelClient(ModelConfig config, Records records)
@@ -182,12 +100,18 @@ ModelClient::ModelClient(ModelConfig config, Records records)
     if (config_.name.find_first_not_of(" \t\r\n") == std::string::npos) {
         throw std::invalid_argument("请在配置中填写 model.name。");
     }
-    if (config_.api_key.find_first_not_of(" \t\r\n") == std::string::npos ||
+    if ((!config_.api_key.empty() &&
+         config_.api_key.find_first_not_of(" \t\r\n") == std::string::npos) ||
         config_.api_key.find_first_of("\r\n") != std::string::npos) {
-        throw std::invalid_argument("模型 API 密钥为空或格式无效。");
+        throw std::invalid_argument("模型 API 密钥格式无效。");
     }
     if (config_.timeout_seconds < 1 || config_.timeout_seconds > 600) {
         throw std::invalid_argument("模型超时须在 1 至 600 秒之间。");
+    }
+    if (!config_.reasoning_effort.empty() &&
+        config_.reasoning_effort != "none" && config_.reasoning_effort != "low" &&
+        config_.reasoning_effort != "medium" && config_.reasoning_effort != "high") {
+        throw std::invalid_argument("模型 reasoning_effort 须为 none、low、medium 或 high。");
     }
 }
 
@@ -202,46 +126,16 @@ ModelReply ModelClient::complete(const std::vector<Message>& messages,
         throw std::runtime_error("无法创建 HTTP 请求。");
     }
 
-    Json request_messages = Json::array();
-    for (const auto& message : messages) {
-        Json entry{{"role", message.role}, {"content", message.content}};
-        if (!message.tool_calls.empty()) {
-            entry["tool_calls"] = Json::array();
-            if (message.content.empty()) {
-                entry["content"] = nullptr;
-            }
-            for (const auto& call : message.tool_calls) {
-                entry["tool_calls"].push_back(
-                    {{"id", call.id}, {"type", "function"},
-                     {"function", {{"name", call.name}, {"arguments", call.arguments}}}});
-            }
-        }
-        if (!message.tool_call_id.empty()) {
-            entry["tool_call_id"] = message.tool_call_id;
-        }
-        request_messages.push_back(std::move(entry));
-    }
-    Json document{{"model", config_.name}, {"messages", std::move(request_messages)},
-                  {"stream", false}};
-    if (max_output_tokens > 0) {
-        document["max_tokens"] = max_output_tokens;
-    }
-    if (!tools.empty()) {
-        document["tools"] = Json::array();
-        for (const auto& tool : tools) {
-            document["tools"].push_back(
-                {{"type", "function"},
-                 {"function", {{"name", tool.name}, {"description", tool.description},
-                               {"parameters", Json::parse(tool.parameters)}}}});
-        }
-        document["tool_choice"] = "auto";
-    }
+    const auto document = make_request(messages, tools, max_output_tokens);
     const auto request = document.dump();
-    const auto url = config_.base_url + "/chat/completions";
+    const auto url = request_url();
 
     CurlHeaders headers(nullptr, curl_slist_free_all);
-    for (const auto& header : {std::string("Content-Type: application/json"),
-                              std::string("Authorization: Bearer ") + config_.api_key}) {
+    std::vector<std::string> request_headers{"Content-Type: application/json"};
+    if (!config_.api_key.empty()) {
+        request_headers.push_back("Authorization: Bearer " + config_.api_key);
+    }
+    for (const auto& header : request_headers) {
         auto* next = curl_slist_append(headers.get(), header.c_str());
         if (!next) {
             throw std::runtime_error("无法创建 HTTP 请求头。");
@@ -294,7 +188,7 @@ ModelReply ModelClient::complete(const std::vector<Message>& messages,
         throw std::runtime_error("模型服务返回错误" +
                                  (detail.empty() ? std::string("。") : "：" + detail));
     }
-    auto reply = parse_reply(parsed);
+    auto reply = parse_response(parsed);
     reply.elapsed = elapsed;
     details["status"] = "ok";
     record(records_, "http_completed", std::move(details));

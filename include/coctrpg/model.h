@@ -9,13 +9,18 @@
 
 namespace coctrpg {
 
+enum class ModelBackend { ollama, openai };
+
 struct ModelConfig {
-    std::string base_url;
-    std::string name;
+    std::string base_url = "http://127.0.0.1:11434/v1";
+    std::string name = "qwen3.6:35b";
     std::string api_key;
-    int timeout_seconds = 60;
+    int timeout_seconds = 180;
     // 当前模型适用单价；未知时留空，禁止猜测价格。
     nlohmann::json pricing = nlohmann::json::object();
+    ModelBackend backend = ModelBackend::ollama;
+    // 空值使用服务默认；Ollama 子类默认开启 high 思考。
+    std::string reasoning_effort{};
 };
 
 struct AgentConfig {
@@ -24,9 +29,9 @@ struct AgentConfig {
     int max_requests = 8;
     int max_tool_calls = 16;
     std::string context{};
-    int context_window_tokens = 65536;
-    int max_output_tokens = 2048;
-    int summary_tokens = 1024;
+    int context_window_tokens = 32768;
+    int max_output_tokens = 4096;
+    int summary_tokens = 4096;
     int recent_messages = 16;
 };
 
@@ -52,6 +57,8 @@ struct ModelReply {
     std::chrono::milliseconds elapsed{0};
     std::optional<WaitCondition> wait{};
     std::vector<ToolResult> tool_results;
+    // 模型内部协议内容，不作为公开聊天投递。
+    std::string reasoning{};
 };
 
 }  // namespace coctrpg

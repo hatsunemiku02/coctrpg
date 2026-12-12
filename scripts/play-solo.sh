@@ -5,32 +5,44 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 cli_args=()
 local_mode=false
 load_directory=""
+config_path="config/ollama.json"
+config_explicit=false
 while [[ $# != 0 ]]; do
     case "$1" in
         --local) local_mode=true; shift ;;
+        --config)
+            [[ $# -ge 2 ]] || { printf '缺少模型配置文件。\n' >&2; exit 1; }
+            config_path="$2"; config_explicit=true; shift 2 ;;
         --load)
             [[ $# -ge 2 ]] || { printf '缺少存档目录。\n' >&2; exit 1; }
             load_directory="$2"; shift 2 ;;
-        *) printf '用法：bash scripts/play-solo.sh [--local] [--load 存档目录]\n' >&2; exit 1 ;;
+        *) printf '用法：bash scripts/play-solo.sh [--local | --config 配置文件] [--load 存档目录]\n' >&2; exit 1 ;;
     esac
 done
 if [[ "$local_mode" == true ]]; then
+    [[ "$config_explicit" == false ]] || { printf '%s\n' '--local 与 --config 不能同时使用。' >&2; exit 1; }
     cli_args=(--local)
 else
-    if [[ ! -f config/local.json ]]; then
-        printf '缺少 config/local.json，请先按 AI-CoC单人测试说明.md 配置。\n' >&2
+    if [[ ! -f "$config_path" ]]; then
+        printf '缺少模型配置：%s\n' "$config_path" >&2
         exit 1
     fi
-    if [[ -z "${ARK_API_KEY:-}" ]]; then
+    model_api_key=""
+    key_env="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["model"].get("api_key_env", ""))' "$config_path")"
+    if [[ -n "$key_env" ]]; then
+        [[ "$key_env" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { printf 'api_key_env 格式无效。\n' >&2; exit 1; }
+        model_api_key="${!key_env-}"
+    fi
+    if [[ -n "$key_env" && -z "$model_api_key" ]]; then
         if [[ ! -t 0 ]]; then
-            printf '请在自己的终端设置 ARK_API_KEY 后启动。\n' >&2
+            printf '请在自己的终端设置 %s 后启动。\n' "$key_env" >&2
             exit 1
         fi
-        read -r -s -p '粘贴火山方舟 API Key（输入不显示）：' ARK_API_KEY
+        read -r -s -p "粘贴模型 API Key（${key_env}，输入不显示）：" model_api_key
         printf '\n'
-        export ARK_API_KEY
+        export "$key_env=$model_api_key"
     fi
-    cli_args=(--config config/local.json)
+    cli_args=(--config "$config_path")
 fi
 
 cmake -S . -B build -DCOCTRPG_ENABLE_FTS5=ON

@@ -93,15 +93,35 @@ GameConfig load_config(const std::filesystem::path& path) {
     const auto document = read_config(config_path);
     const auto& model = object_field(document, "model");
     AgentConfig config;
+    // 旧配置省略 backend 时仍按原有云端协议读取。
+    const auto backend = model.contains("backend") ? string_field(model, "backend") : "openai";
+    if (backend == "ollama") {
+        config.model.backend = ModelBackend::ollama;
+    } else if (backend == "openai") {
+        config.model.backend = ModelBackend::openai;
+        config.model.timeout_seconds = 60;
+        config.context_window_tokens = 65536;
+        config.max_output_tokens = 2048;
+        config.summary_tokens = 1024;
+    } else {
+        throw std::runtime_error("未知模型后端：" + backend);
+    }
     config.model.base_url = string_field(model, "base_url");
     config.model.name = string_field(model, "name");
-    const auto key_env = string_field(model, "api_key_env");
-    const auto* key = std::getenv(key_env.c_str());
-    if (key == nullptr || *key == '\0') {
-        throw std::runtime_error("环境变量 " + key_env +
-                                 " 未设置，请先设置模型 API 密钥。");
+    if (model.contains("api_key_env")) {
+        const auto key_env = string_field(model, "api_key_env");
+        const auto* key = std::getenv(key_env.c_str());
+        if (key == nullptr || *key == '\0') {
+            throw std::runtime_error("环境变量 " + key_env +
+                                     " 未设置，请先设置模型 API 密钥。");
+        }
+        config.model.api_key = key;
+    } else if (config.model.backend == ModelBackend::openai) {
+        throw std::runtime_error("云端模型须配置 api_key_env。");
     }
-    config.model.api_key = key;
+    if (model.contains("reasoning_effort")) {
+        config.model.reasoning_effort = string_field(model, "reasoning_effort");
+    }
     if (model.contains("pricing")) {
         const auto& price = object_field(model, "pricing");
         config.model.pricing["currency"] = string_field(price, "currency");
