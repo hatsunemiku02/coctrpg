@@ -1,6 +1,7 @@
 #include "coctrpg/agent.h"
 
 #include "coctrpg/model_client.h"
+#include "ai/input_budget.h"
 #include "state.h"
 
 #include <nlohmann/json.hpp>
@@ -33,38 +34,6 @@ Message chat_message(const Chat& chat, const std::string& self,
     const std::string label = sender.type == ParticipantType::robot
                                   ? "程序机器人 " : "参与者 ";
     return {"user", "[" + label + sender.id + " / " + sender.name + "]\n" + message.text};
-}
-
-// 以序列化字节数作为保守 token 估计，覆盖中文、转义和工具协议。
-std::size_t cost(const Message& message) {
-    Json entry{{"role", message.role}, {"content", message.content}};
-    if (!message.reasoning.empty()) {
-        entry["reasoning"] = message.reasoning;
-    }
-    if (!message.tool_call_id.empty()) {
-        entry["tool_call_id"] = message.tool_call_id;
-    }
-    for (const auto& call : message.tool_calls) {
-        entry["tool_calls"].push_back(
-            {{"id", call.id}, {"type", "function"},
-             {"function", {{"name", call.name}, {"arguments", call.arguments}}}});
-    }
-    return entry.dump().size() + 64;
-}
-
-std::size_t cost(const std::vector<Message>& messages,
-                 const std::vector<ToolDefinition>& tools = {}) {
-    std::size_t total = 128;
-    for (const auto& message : messages) {
-        total += cost(message);
-    }
-    for (const auto& tool : tools) {
-        total += Json{{"type", "function"},
-                      {"function", {{"name", tool.name}, {"description", tool.description},
-                                    {"parameters", Json::parse(tool.parameters)}}}}
-                     .dump().size() + 64;
-    }
-    return total;
 }
 
 ToolDefinition finish_definition() {
@@ -176,6 +145,7 @@ struct Agent::Session {
     std::uint64_t history_version = 0;
     std::string summary;
     std::uint64_t summary_until = 0;
+    InputBudget budget;
     std::unique_ptr<Turn> turn;
 };
 
@@ -288,9 +258,11 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         // get 失败只丢弃此次 HTTP；保留摘要、case 和已完成的工具。
         auto reply = turn.pending.get();
         turn.account(reply);
+        if (turn.summarizing_until == 0)
+            session.budget.received(reply.prompt_tokens);
         if (turn.summarizing_until != 0) {
             if (!reply.tool_calls.empty() || reply.text.empty() ||
-                cost(Message{"system", reply.text}) >
+                input_cost(Message{"system", reply.text}) >
                     static_cast<std::size_t>(context_window_tokens_ - summary_tokens_)) {
                 throw std::runtime_error("历史摘要无效或过大，原摘要仍保留。");
             }
@@ -414,20 +386,25 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
     messages.insert(messages.end(), turn.protocol.begin(), turn.protocol.end());
     const auto budget = static_cast<std::size_t>(
         context_window_tokens_ - max_output_tokens_);
-    if (cost(messages, definitions) > budget) {
+    if (session.budget.estimate(messages, definitions) > budget) {
         auto fixed = base;
         fixed.insert(fixed.end(), turn.protocol.begin(), turn.protocol.end());
-        if (cost(fixed, definitions) > budget) {
-            throw std::runtime_error("固定资料或当前工具协议超过上下文预算，请调整资料或预算。");
+        const auto fixed_tokens = session.budget.estimate(fixed, definitions);
+        if (fixed_tokens > budget) {
+            record(records_, "context_budget_exceeded",
+                   {{"estimated_input_tokens", fixed_tokens}, {"input_tokens_limit", budget}});
+            throw std::runtime_error("固定资料或当前工具协议超过上下文预算（估算 " +
+                                     std::to_string(fixed_tokens) + "，可用 " +
+                                     std::to_string(budget) + "），请调整资料或预算。");
         }
         // 优先保留最近消息；仍超限时逐步缩到至少最新一条。
         std::size_t keep = std::min(raw.size(), static_cast<std::size_t>(recent_messages_));
         auto tail_cost = [&](std::size_t count) {
-            std::size_t total = cost(fixed, definitions);
+            auto tail = fixed;
             for (std::size_t i = raw.size() - count; i < raw.size(); ++i) {
-                total += cost(chat_message(chat, participant_id_, *raw[i]));
+                tail.push_back(chat_message(chat, participant_id_, *raw[i]));
             }
-            return total;
+            return session.budget.estimate(tail, definitions);
         };
         while (keep > 1 && tail_cost(keep) > budget) {
             --keep;
@@ -445,11 +422,11 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         }
         const auto summary_budget = static_cast<std::size_t>(
             context_window_tokens_ - summary_tokens_);
-        std::size_t total = cost(summary);
+        std::size_t total = input_cost(summary);
         std::uint64_t until = 0;
         for (std::size_t i = 0; i < raw.size() - keep; ++i) {
             auto message = chat_message(chat, participant_id_, *raw[i]);
-            const auto size = cost(message);
+            const auto size = input_cost(message);
             if (total + size > summary_budget) {
                 break;
             }
@@ -469,11 +446,18 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
     if (turn.requests >= max_requests_) {
         throw std::runtime_error("本轮模型请求达到上限；已执行结果保留，请核对后 /reset 开启新轮次。");
     }
+    const auto estimated_input = turn.summarizing_until ? input_cost(messages) :
+        session.budget.estimate(messages, definitions);
+    if (!turn.summarizing_until) session.budget.sent(messages, definitions);
     turn.pending = send(client_, std::move(messages), std::move(definitions),
                         turn.summarizing_until ? summary_tokens_ : max_output_tokens_,
                         {{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor},
                          {"purpose", turn.summarizing_until ? "summary" : "response"},
-                         {"attempt", turn.requests + 1}});
+                         {"attempt", turn.requests + 1},
+                         {"estimated_input_tokens", estimated_input},
+                         {"input_tokens_limit", turn.summarizing_until ?
+                              context_window_tokens_ - summary_tokens_ :
+                              context_window_tokens_ - max_output_tokens_}});
     ++turn.requests;
     return std::nullopt;
 }

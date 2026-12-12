@@ -38,6 +38,7 @@ add_library(coctrpg_runtime STATIC
     src/ai/model_client.cc
     src/ai/model_client_factory.cc
     src/ai/chat_completions.cc
+    src/ai/input_budget.cc
     src/ai/ollama_model_client.cc
     src/ai/openai_model_client.cc
     src/ai/response_scheduler.cc
