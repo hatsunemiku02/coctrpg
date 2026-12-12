@@ -162,10 +162,12 @@ std::vector<ToolDefinition> ToolRobot::definitions() const {
         {"record_check", "记录你作出的鉴定，不自动裁定成功，结论仍由你判断。"
                          "操作顺序：1）取得真实角色卡ID和技能/属性值；已有成功结果可复用，"
                          "缺少时先用 read_character，所需规则用 search_rules 查询。"
+                         "鉴定字段须符合已查到的剧本或规则，不把不同技能当作同一种。"
                          "2）调用 roll_dice，取得成功结果中的 data.rolls、data.total 和 data.roll_call_id。"
                          "3）character_id 填角色卡的 id，roll_call_id 原样复制 data.roll_call_id，"
                          "并提交真实字段、难度、结论和 basis；不要创建新的鉴定编号，未查到规则时如实注明。"
-                         "4）确认本工具返回 ok=true，核对 data 中的真实角色值和骰点后，再公开鉴定与对应效果。"
+                         "4）确认本工具返回 ok=true，核对 data 中的真实角色值和骰点后，"
+                         "公开回复先写“角色：技能/属性 数值，难度，骰点，成功等级或失败”，再叙述对应效果。"
                          "记录失败时按错误纠正参数，继续引用原骰点，不为修正记录重掷；"
                          "无法修正时说明鉴定未完成，暂停叙述该项检定的效果。",
          schema({{"character_id", kCharacterId}, {"field", kString}, {"roll_call_id", kRollCallId},
@@ -339,7 +341,8 @@ std::optional<std::string> ToolRobot::execute_function(const ToolContext& contex
             throw std::invalid_argument("鉴定必须关联本轮已经成功执行的 roll_dice。");
         }
         result = {{"assessment_author", "ai"}, {"rules_verified_by_program", false},
-                  {"character_id", character_id}, {"field", field}, {"actual_value", value->second},
+                  {"character_id", character_id}, {"character_name", card.name},
+                  {"field", field}, {"actual_value", value->second},
                   {"roll_call_id", args.at("roll_call_id")},
                   {"dice_request", Json::parse(roll->second.arguments)},
                   {"dice_result", Json::parse(roll->second.result).at("data")},

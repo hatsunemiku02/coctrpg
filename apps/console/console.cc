@@ -144,6 +144,37 @@ void print_combat(const CombatState& combat) {
               << combat.order.at(combat.turn) << "\n";
 }
 
+void print_checks(std::ostream& output, GroupId group, const ModelReply& reply) {
+    std::set<std::string> recorded_rolls;
+    for (const auto& tool : reply.tool_results) {
+        if (tool.call.name != "record_check") continue;
+        const auto result = nlohmann::json::parse(tool.result, nullptr, false);
+        if (!result.is_object()) continue;
+        if (result.value("ok", nlohmann::json{}) != true) {
+            output << "\n[群 " << group << "，检定记录失败] "
+                   << result.value("error", std::string{"结果格式错误。"}) << "\n";
+            continue;
+        }
+        const auto& data = result.at("data");
+        recorded_rolls.insert(data.at("roll_call_id").get<std::string>());
+        output << "\n[群 " << group << "，AI 检定] "
+               << data.value("character_name", data.at("character_id").get<std::string>())
+               << "：" << data.at("field").get<std::string>()
+               << " " << data.at("actual_value").get<int>()
+               << "；难度：" << data.at("difficulty").get<std::string>()
+               << "；骰点：" << data.at("dice_result").at("total").get<std::int64_t>()
+               << "；结果：" << data.at("conclusion").get<std::string>() << "\n";
+    }
+    for (const auto& tool : reply.tool_results) {
+        if (tool.call.name != "roll_dice" || recorded_rolls.count(tool.call.id)) continue;
+        const auto result = nlohmann::json::parse(tool.result, nullptr, false);
+        if (!result.is_object() || result.value("ok", nlohmann::json{}) != true) continue;
+        output << "\n[群 " << group << "，掷骰说明] 总值："
+               << result.at("data").at("total").get<std::int64_t>()
+               << "；尚无对应检定记录，不能据此确认检定项与成败。\n";
+    }
+}
+
 void print_approval(std::ostream& output, const nlohmann::json& request) {
     const auto& preview = request.at("preview");
     const auto scope = preview.at("scope").get<std::string>();
@@ -467,6 +498,8 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
                    << "\n已执行结果保留；可用 /start 或 /reply 重试。\n";
             continue;
         }
+        // 检定记录可能涉及暗骰，仅向管理员显示摘要，不公开依据或工具原文。
+        if (actor_ == game_->admin_id()) print_checks(output, event.group, event.reply);
         output << "\n[群 " << event.group << "] "
                << game_->chat.participant(event.participant_id).name << "：\n"
                << (event.reply.text.empty() ? "（本轮继续等待）" : event.reply.text)
