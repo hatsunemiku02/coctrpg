@@ -56,6 +56,7 @@ add_library(coctrpg_runtime STATIC
     src/robots/tool_robot.cc
     src/robots/function_tools.cc
     src/tools/character_manager.cc
+    src/tools/check.cc
     src/tools/combat_tracker.cc
     src/tools/dice_roller.cc
     src/tools/progress.cc

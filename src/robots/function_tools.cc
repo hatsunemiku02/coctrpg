@@ -1,5 +1,7 @@
 #include "coctrpg/tool_robot.h"
 
+#include "coctrpg/check.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -24,8 +26,6 @@ const Json kCharacterId{{"type", "string"}, {"minLength", 1},
     {"description", "已有角色卡ID，使用 list_characters 或 read_character 返回的 id；不是参与者或工具调用ID。"}};
 const Json kNewCharacterId{{"type", "string"}, {"minLength", 1},
     {"description", "新角色卡的唯一ID；创建后用于读取、修改和鉴定，不是聊天参与者ID。"}};
-const Json kRollCallId{{"type", "string"}, {"minLength", 1},
-    {"description", "复制本轮 roll_dice 成功结果中的 data.roll_call_id；不是工具名称，不能自行编造。"}};
 const Json kProgressId{{"type", "string"}, {"minLength", 1},
     {"description", "进度事实条目ID；新增时自行指定，更新或删除时使用 read_progress 返回的已有 id。"}};
 const Json kSectionId{{"type", "string"}, {"minLength", 1},
@@ -155,24 +155,25 @@ std::string public_reply(const std::string& actor, const std::string& name,
 
 std::vector<ToolDefinition> ToolRobot::definitions() const {
     std::vector<ToolDefinition> result{
-        {"roll_dice", "真实掷骰。返回每颗骰点、总值及真实 roll_call_id，供 record_check 直接引用。"
-                      "不裁定成功等级；鉴定记录失败时不得为了修正记录而重掷骰子。",
+        {"roll_dice", "普通掷骰，返回每颗骰点和总值，不裁定检定成败。"
+                      "技能或属性检定直接使用 check，不先调用本工具。",
          schema({{"count", kInteger}, {"sides", kInteger}, {"modifier", kInteger}},
                 {"count", "sides", "modifier"}).dump()},
-        {"record_check", "记录你作出的鉴定，不自动裁定成功，结论仍由你判断。"
-                         "操作顺序：1）取得真实角色卡ID和技能/属性值；已有成功结果可复用，"
-                         "缺少时先用 read_character，所需规则用 search_rules 查询。"
-                         "鉴定字段须符合已查到的剧本或规则，不把不同技能当作同一种。"
-                         "2）调用 roll_dice，取得成功结果中的 data.rolls、data.total 和 data.roll_call_id。"
-                         "3）character_id 填角色卡的 id，roll_call_id 原样复制 data.roll_call_id，"
-                         "并提交真实字段、难度、结论和 basis；不要创建新的鉴定编号，未查到规则时如实注明。"
-                         "4）确认本工具返回 ok=true，核对 data 中的真实角色值和骰点后，"
-                         "公开回复先写“角色：技能/属性 数值，难度，骰点，成功等级或失败”，再叙述对应效果。"
-                         "记录失败时按错误纠正参数，继续引用原骰点，不为修正记录重掷；"
-                         "无法修正时说明鉴定未完成，暂停叙述该项检定的效果。",
-         schema({{"character_id", kCharacterId}, {"field", kString}, {"roll_call_id", kRollCallId},
-                 {"difficulty", kString}, {"conclusion", kString}, {"basis", kString}},
-                {"character_id", "field", "roll_call_id", "difficulty", "conclusion", "basis"}).dump()},
+        {"check", "执行一次 CoC 第七版普通技能/属性检定：程序读取角色卡真实字段，"
+                  "掷 1D100 并判定成功等级及是否达到指定难度。"
+                  "character_id 使用已有角色卡 id，field 使用卡片中真实技能/属性名；"
+                  "你依据已读剧本和规则选择字段与难度，可用 basis 写明条件原文和出处。"
+                  "不要自行提供数值、骰点或成败结论，也不要先调用 roll_dice。"
+                  "结果中的 conclusion 为成功等级，passed 才表示是否达到指定难度；"
+                  "普通成功不一定通过困难或极难检定。"
+                  "确认 ok=true 后，公开写明角色、字段、实际数值、难度、骰点、成功等级"
+                  "及是否通过，再叙述对应效果；不得重新计算或改变工具结论。"
+                  "执行失败时按错误修正参数；已成功的检定不要重复执行。"
+                  "本工具不处理奖励/惩罚骰、对抗或孤注一掷的特殊结算。",
+         schema({{"character_id", kCharacterId}, {"field", kString},
+                 {"difficulty", {{"type", "string"}, {"enum", {"普通", "困难", "极难"}}}},
+                 {"basis", kString}},
+                {"character_id", "field", "difficulty"}).dump()},
         {"list_characters", "列出自己有权读取的角色卡 ID 与名称；结果中的 id 是角色卡ID，不是聊天参与者ID。",
          schema(Json::object(), {}).dump()},
         {"read_character", "读取角色卡背景、当前数值、物品和状态标签；背景用于安排故事导入。",
@@ -290,7 +291,7 @@ std::optional<std::string> ToolRobot::execute(const ToolContext& context, const 
     logged = true;
     // 查询资料可能包含未公开的人物背景或主持秘密，只作为 tool 消息返回。
     const bool private_result = call.name == "read_character" ||
-                                call.name == "record_check" ||
+                                call.name == "check" ||
                                 call.name == "search_rules" || call.name == "search_scenario" ||
                                 call.name == "read_scenario" ||
                                 call.name == "read_progress" ||
@@ -327,28 +328,26 @@ std::optional<std::string> ToolRobot::execute_function(const ToolContext& contex
         const auto roll = dice_.roll(actor, {args.at("count").get<int>(),
                                             args.at("sides").get<int>(),
                                             args.at("modifier").get<int>()});
-        result = {{"rolls", roll.rolls}, {"total", roll.total}, {"roll_call_id", call.id}};
-    } else if (call.name == "record_check") {
+        result = {{"rolls", roll.rolls}, {"total", roll.total}};
+    } else if (call.name == "check") {
         const auto character_id = args.at("character_id").get<std::string>();
         const auto field = args.at("field").get<std::string>();
         const auto card = characters_.read(actor, character_id);
         const auto value = card.values.find(field);
         if (value == card.values.end()) throw std::invalid_argument("角色卡没有该鉴定字段。");
-        const auto roll = function_executions_.find(std::make_tuple(
-            actor, context.group, context.turn, args.at("roll_call_id").get<std::string>()));
-        if (roll == function_executions_.end() || roll->second.name != "roll_dice" ||
-            !Json::parse(roll->second.result).value("ok", false)) {
-            throw std::invalid_argument("鉴定必须关联本轮已经成功执行的 roll_dice。");
-        }
-        result = {{"assessment_author", "ai"}, {"rules_verified_by_program", false},
+        if (value->second < 0) throw std::invalid_argument("检定字段的数值不能为负数。");
+        const auto difficulty = args.at("difficulty").get<std::string>();
+        const auto roll = dice_.roll(actor, {1, 100, 0});
+        const auto check = evaluate_check(value->second, roll.rolls.front(), difficulty);
+        result = {{"assessment_author", "program"}, {"ruleset", "coc7"},
                   {"character_id", character_id}, {"character_name", card.name},
                   {"field", field}, {"actual_value", value->second},
-                  {"roll_call_id", args.at("roll_call_id")},
-                  {"dice_request", Json::parse(roll->second.arguments)},
-                  {"dice_result", Json::parse(roll->second.result).at("data")},
-                  {"difficulty", args.at("difficulty")}, {"conclusion", args.at("conclusion")},
-                  {"basis", args.at("basis")}};
-        record(chat_.records(), "ai_check", result);
+                  {"dice_request", {{"count", 1}, {"sides", 100}, {"modifier", 0}}},
+                  {"dice_result", {{"rolls", roll.rolls}, {"total", roll.total}}},
+                  {"difficulty", difficulty}, {"target_value", check.target_value},
+                  {"conclusion", check.conclusion}, {"passed", check.passed}};
+        if (args.contains("basis")) result["basis"] = args.at("basis");
+        record(chat_.records(), "check_resolved", result);
     } else if (call.name == "list_characters") {
         result = Json::array();
         for (const auto& card : characters_.list(actor)) {
