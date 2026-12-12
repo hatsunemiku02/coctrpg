@@ -36,6 +36,8 @@ public:
     std::vector<ToolDefinition> definitions() const override;
     std::string execute(const ToolContext& context, const ToolCall& call) override;
     std::string context(const std::string& actor, GroupId group) const override;
+    nlohmann::json save_state() const;
+    void restore_state(const nlohmann::json& state);
 
 private:
     struct Execution {

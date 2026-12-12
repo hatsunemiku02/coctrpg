@@ -22,6 +22,8 @@ public:
     GameRole role(const std::string& id) const;
     void bind_agent(const std::string& id, AgentConfig config);
     ai::Agent& agent(const std::string& id) const;
+    nlohmann::json save_state() const;
+    void restore_state(const nlohmann::json& state);
 
 private:
     struct Entry {

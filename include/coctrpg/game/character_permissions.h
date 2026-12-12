@@ -19,6 +19,10 @@ struct CharacterAccess {
     bool write = false;
 };
 
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(CharacterActions, create_characters, manage_combat,
+                                read_all_characters, write_all_characters)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(CharacterAccess, read, write)
+
 class CharacterPermissions : public CharacterAuthorization, public CombatAuthorization {
 public:
     explicit CharacterPermissions(const std::string& admin_id);
@@ -26,6 +30,8 @@ public:
     void grant_character(const std::string& actor, const std::string& id,
                          CharacterAccess access);
     void revoke_participant(const std::string& actor);
+    nlohmann::json save_state() const;
+    void restore_state(const nlohmann::json& state);
 
     bool allows(const std::string& actor, CharacterOperation operation,
                 const std::string& character) const override;

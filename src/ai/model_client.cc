@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <memory>
 #include <set>
@@ -75,6 +76,7 @@ std::string error_message(const Json& response) {
 }
 
 std::string redact_key(std::string text, const std::string& key) {
+    if (key.empty()) return text;
     std::size_t position = 0;
     while ((position = text.find(key, position)) != std::string::npos) {
         text.replace(position, key.size(), "[redacted]");
@@ -166,7 +168,9 @@ ModelReply parse_reply(const Json& response) {
 
 }  // namespace
 
-ModelClient::ModelClient(ModelConfig config) : config_(std::move(config)) {
+ModelClient::ModelClient(ModelConfig config, Records records)
+    : config_(std::move(config)), records_(std::move(records)) {
+    if (records_) records_->protect(config_.api_key);
     while (!config_.base_url.empty() && config_.base_url.back() == '/') {
         config_.base_url.pop_back();
     }
@@ -189,7 +193,8 @@ ModelClient::ModelClient(ModelConfig config) : config_(std::move(config)) {
 
 ModelReply ModelClient::complete(const std::vector<Message>& messages,
                                 const std::vector<ToolDefinition>& tools,
-                                int max_output_tokens) const {
+                                int max_output_tokens, Json context) const {
+    Recorder::Scope scope(std::move(context));
     static const auto runtime = std::make_shared<CurlRuntime>();
     const auto request_runtime = runtime;  // 后台 HTTP 在退出时仍持有全局初始化状态。
     CurlHandle handle(curl_easy_init(), curl_easy_cleanup);
@@ -258,18 +263,28 @@ ModelReply ModelClient::complete(const std::vector<Message>& messages,
                                static_cast<long>(config_.timeout_seconds)));
     check_curl(curl_easy_setopt(handle.get(), CURLOPT_NOSIGNAL, 1L));
 
+    static std::atomic<std::uint64_t> next_request{0};
+    const auto request_id = std::to_string(++next_request);
+    record(records_, "http_started", {{"request_id", request_id}, {"url", url},
+           {"model", config_.name}, {"request", document}, {"pricing", config_.pricing}});
     const auto start = std::chrono::steady_clock::now();
     const auto result = curl_easy_perform(handle.get());
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - start);
-    if (response.too_large) {
-        throw std::runtime_error("模型响应超过 8 MiB，已停止接收。");
-    }
-    check_curl(result);
-
     long status = 0;
-    check_curl(curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &status));
+    const auto info_result = curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &status);
     const auto parsed = Json::parse(response.body, nullptr, false);
+    Json details{{"request_id", request_id}, {"model", config_.name}, {"http_status", status},
+                 {"elapsed_us", std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - start).count()},
+                 {"raw_response", response.body},
+                 {"usage", parsed.is_object() ? parsed.value("usage", Json{}) : Json{}},
+                 {"pricing", config_.pricing}};
+    if (parsed.is_object() && parsed.contains("choices")) details["choices"] = parsed["choices"];
+    try {
+    if (response.too_large) throw std::runtime_error("模型响应超过 8 MiB，已停止接收。");
+    check_curl(result);
+    check_curl(info_result);
     const auto detail = redact_key(error_message(parsed), config_.api_key);
     if (status < 200 || status >= 300) {
         throw std::runtime_error("模型请求返回 HTTP " + std::to_string(status) +
@@ -281,7 +296,19 @@ ModelReply ModelClient::complete(const std::vector<Message>& messages,
     }
     auto reply = parse_reply(parsed);
     reply.elapsed = elapsed;
+    details["status"] = "ok";
+    record(records_, "http_completed", std::move(details));
     return reply;
+    } catch (const std::exception& error) {
+        details["status"] = "error";
+        details["error"] = error.what();
+        record(records_, "http_completed", std::move(details));
+        throw;
+    }
+}
+
+nlohmann::json ModelClient::identity() const {
+    return {{"model", config_.name}, {"base_url", config_.base_url}};
 }
 
 }  // namespace coctrpg::ai

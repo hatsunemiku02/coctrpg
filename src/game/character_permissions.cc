@@ -1,9 +1,18 @@
 #include "coctrpg/game/character_permissions.h"
+#include "state.h"
 
 namespace coctrpg {
 
 CharacterPermissions::CharacterPermissions(const std::string& admin_id)
     : admin_id_(admin_id) {}
+
+nlohmann::json CharacterPermissions::save_state() const {
+    return {{"actions", actions_}, {"characters", characters_}};
+}
+void CharacterPermissions::restore_state(const nlohmann::json& value) {
+    actions_ = value.at("actions").get<decltype(actions_)>();
+    characters_ = value.at("characters").get<decltype(characters_)>();
+}
 
 void CharacterPermissions::set_actions(const std::string& actor,
                                        CharacterActions actions) {

@@ -37,6 +37,8 @@ public:
     std::vector<ResponseEvent> poll(Clock::time_point now = Clock::now());
     bool has_work() const;
     bool has_unfinished(const std::string& participant_id, GroupId group) const;
+    nlohmann::json save_state() const;
+    void restore_state(const nlohmann::json& state);
 
 private:
     struct Impl;

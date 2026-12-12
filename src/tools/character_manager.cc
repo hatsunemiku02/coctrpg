@@ -1,4 +1,5 @@
 #include "coctrpg/character_manager.h"
+#include "state.h"
 
 #include <nlohmann/json.hpp>
 
@@ -42,8 +43,8 @@ int integer_value(const Json& value) {
 
 }  // namespace
 
-CharacterManager::CharacterManager(CharacterAuthorization& authorization)
-    : authorization_(authorization) {}
+CharacterManager::CharacterManager(CharacterAuthorization& authorization, Records records)
+    : authorization_(authorization), records_(std::move(records)) {}
 
 void CharacterManager::create(const std::string& actor, CharacterCard card) {
     require_access(actor, CharacterOperation::create, card.id);
@@ -59,6 +60,8 @@ void CharacterManager::create(const std::string& actor, CharacterCard card) {
         throw std::invalid_argument("角色卡 ID 已存在：" + id);
     }
     authorization_.character_created(actor, id);
+    record(records_, "character_changed",
+           {{"actor", actor}, {"id", id}, {"before", nullptr}, {"after", characters_.at(id)}});
 }
 
 const CharacterCard& CharacterManager::find(const std::string& id) const {
@@ -149,7 +152,10 @@ int CharacterManager::change_value(const std::string& actor, const std::string& 
         next > std::numeric_limits<int>::max()) {
         throw std::overflow_error("角色数值变更超出 int 范围。");
     }
+    const auto before = characters_.at(id);
     found->second = static_cast<int>(next);
+    record(records_, "character_changed",
+           {{"actor", actor}, {"id", id}, {"before", before}, {"after", characters_.at(id)}});
     return found->second;
 }
 
@@ -158,7 +164,10 @@ void CharacterManager::set_items(const std::string& actor, const std::string& id
     require_access(actor, CharacterOperation::write, id);
     find(id);
     validate_strings(items, "物品");
+    const auto before = characters_.at(id);
     characters_.at(id).items = std::move(items);
+    record(records_, "character_changed",
+           {{"actor", actor}, {"id", id}, {"before", before}, {"after", characters_.at(id)}});
 }
 
 void CharacterManager::set_tags(const std::string& actor, const std::string& id,
@@ -166,7 +175,10 @@ void CharacterManager::set_tags(const std::string& actor, const std::string& id,
     require_access(actor, CharacterOperation::write, id);
     find(id);
     validate_strings(tags, "状态标签");
+    const auto before = characters_.at(id);
     characters_.at(id).tags = std::move(tags);
+    record(records_, "character_changed",
+           {{"actor", actor}, {"id", id}, {"before", before}, {"after", characters_.at(id)}});
 }
 
 void CharacterManager::require_access(const std::string& actor,
@@ -174,6 +186,18 @@ void CharacterManager::require_access(const std::string& actor,
                                       const std::string& id) const {
     if (!authorization_.allows(actor, operation, id)) {
         throw std::runtime_error("没有执行此操作的权限。");
+    }
+}
+
+nlohmann::json CharacterManager::save_state() const {
+    return characters_;
+}
+void CharacterManager::restore_state(const std::string& actor, const nlohmann::json& value) {
+    state::require(value.is_object());
+    characters_.clear();
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        const auto id = load(actor, it.value().dump());
+        state::require(id == it.key());
     }
 }
 

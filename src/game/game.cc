@@ -1,4 +1,5 @@
 #include "coctrpg/game.h"
+#include "state.h"
 
 #include <stdexcept>
 #include <utility>
@@ -29,14 +30,15 @@ Game::Game(GameConfig config)
       dice_permissions(admin_id_),
       material_permissions(admin_id_),
       scenario_permissions(admin_id_, &kp_id_),
-      chat(chat_permissions),
+      chat(chat_permissions, config.records),
       progress_permissions(admin_id_, kp_id_, chat),
-      characters(character_permissions),
-      dice(dice_permissions),
-      combat(character_permissions, characters),
-      materials(material_permissions, std::move(config.retriever)),
-      scenario_materials(scenario_permissions, std::move(config.scenario_retriever)),
-      progress(progress_permissions),
+      characters(character_permissions, config.records),
+      dice(dice_permissions, config.records),
+      combat(character_permissions, characters, config.records),
+      materials(material_permissions, std::move(config.retriever), config.records),
+      scenario_materials(scenario_permissions, std::move(config.scenario_retriever),
+                         config.records, "scenario"),
+      progress(progress_permissions, config.records),
       tool_robot("tools", chat, characters, dice, &materials, &progress, &scenario_materials),
       participants(chat, &tool_robot),
       responses(chat, participants, config.response_schedule) {
@@ -117,6 +119,77 @@ void Game::transfer_admin(const std::string& actor, const std::string& new_admin
         throw std::invalid_argument("管理员必须是活动的真人 KP 或 PL。");
     }
     admin_id_ = new_admin_id;
+    record(chat.records(), "admin_transferred", {{"from", actor}, {"to", new_admin_id}});
+}
+
+nlohmann::json Game::save_state(const std::string& actor) const {
+    require_admin(actor);
+    nlohmann::json snapshot{{"format", "coctrpg.game"}, {"version", 1},
+            {"admin", admin_id_}, {"kp", kp_id_}, {"main_group", main_group_id_},
+            {"chat", chat.save_state()}, {"characters", characters.save_state()},
+            {"progress", nlohmann::json::parse(progress.save(actor))},
+            {"combat", combat.save_state()}, {"participants", participants.save_state()},
+            {"chat_permissions", chat_permissions.save_state()},
+            {"character_permissions", character_permissions.save_state()},
+            {"dice_permissions", dice_permissions.save_state()},
+            {"responses", responses.save_state()}, {"tools", tool_robot.save_state()},
+            {"log_directory", chat.records() ? chat.records()->directory().string() : ""}};
+    return chat.records() ? chat.records()->sanitize(std::move(snapshot)) : snapshot;
+}
+
+void Game::restore_state(const nlohmann::json& value) {
+    state::require(value.at("format") == "coctrpg.game" && value.at("version") == 1);
+    state::require(value.at("chat").at("participants").at(kp_id_).at("type") ==
+                   static_cast<int>(chat.participant(kp_id_).type),
+                   "存档 KP 类型与当前配置不匹配。");
+    Recorder::Scope scope({{"operation", "restore_candidate"}});
+    chat.restore_state(value.at("chat"));
+    admin_id_ = value.at("admin").get<std::string>();
+    state::require(value.at("kp") == kp_id_, "存档 KP 与当前配置不匹配。");
+    main_group_id_ = state::integer(value.at("main_group"));
+    const auto& admin = chat.participant(admin_id_);
+    state::require(admin.active && admin.type == ParticipantType::human);
+    state::require(chat.participant(kp_id_).active);
+    const auto& robot = chat.participant(tool_robot.participant_id());
+    state::require(robot.active && robot.type == ParticipantType::robot);
+    chat.group(admin_id_, main_group_id_);
+    characters.restore_state(admin_id_, value.at("characters"));
+    progress.restore(admin_id_, value.at("progress").dump());
+    combat.restore_state(admin_id_, value.at("combat"));
+    chat_permissions.restore_state(value.at("chat_permissions"));
+    character_permissions.restore_state(value.at("character_permissions"));
+    dice_permissions.restore_state(value.at("dice_permissions"));
+    // 模块完成类型检查后，核对权限引用，避免损坏存档凭空产生访问对象。
+    const auto validate_people = [&](const auto& object) {
+        for (auto it = object.begin(); it != object.end(); ++it) {
+            state::require(chat.participant(it.key()).active);
+        }
+    };
+    validate_people(value.at("chat_permissions").at("actions"));
+    validate_people(value.at("chat_permissions").at("groups"));
+    validate_people(value.at("character_permissions").at("actions"));
+    validate_people(value.at("character_permissions").at("characters"));
+    for (auto it = value.at("chat_permissions").at("groups").begin();
+         it != value.at("chat_permissions").at("groups").end(); ++it) {
+        for (const auto& access : it.value()) {
+            state::require(access.is_array() && access.size() == 2);
+            chat.group(admin_id_, state::integer(access.at(0)));
+        }
+    }
+    for (auto it = value.at("character_permissions").at("characters").begin();
+         it != value.at("character_permissions").at("characters").end(); ++it) {
+        for (auto card = it.value().begin(); card != it.value().end(); ++card) {
+            characters.read(admin_id_, card.key());
+        }
+    }
+    for (const auto& id : value.at("dice_permissions")) {
+        state::require(chat.participant(id.get<std::string>()).active);
+    }
+    participants.restore_state(value.at("participants"));
+    state::require(participants.role(kp_id_) == GameRole::kp &&
+                   participants.role(admin_id_) != GameRole::npc);
+    responses.restore_state(value.at("responses"));
+    tool_robot.restore_state(value.at("tools"));
 }
 
 }  // namespace coctrpg

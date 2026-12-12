@@ -13,7 +13,8 @@ class ModelClient;
 // 固定 AI 身份；每群独立维护摘要与未完成轮次。状态操作均在调用线程执行。
 class Agent {
 public:
-    Agent(std::string participant_id, AgentConfig config, FunctionTools* tools = nullptr);
+    Agent(std::string participant_id, AgentConfig config, FunctionTools* tools = nullptr,
+          Records records = {});
     ~Agent();
     // 额外提示仅用于新轮次；未完成轮次重试沿用原提示，成功后释放。
     ModelReply respond(Chat& chat, GroupId group,
@@ -23,6 +24,8 @@ public:
                                    const std::string& extra_prompt = {}) const;
     // 清空历史、移出群或撤销任务时丢弃旧轮次及摘要，不发布过时结果。
     void cancel(GroupId group) const;
+    nlohmann::json save_state() const;
+    void restore_state(const nlohmann::json& state, const Chat& chat);
 
 private:
     struct Turn;
@@ -31,6 +34,7 @@ private:
     std::string system_prompt_;
     std::string context_;
     std::shared_ptr<ModelClient> client_;
+    Records records_;
     FunctionTools* tools_;
     int max_requests_;
     int max_tool_calls_;

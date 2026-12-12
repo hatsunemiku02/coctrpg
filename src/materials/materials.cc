@@ -88,8 +88,9 @@ std::vector<RuleExcerpt> parse(const RuleSource& source) {
 }  // namespace
 
 Materials::Materials(MaterialAuthorization& authorization,
-                     std::unique_ptr<MaterialRetriever> retriever)
-    : authorization_(authorization), retriever_(std::move(retriever)) {
+                     std::unique_ptr<MaterialRetriever> retriever, Records records, std::string kind)
+    : authorization_(authorization), retriever_(std::move(retriever)),
+      records_(std::move(records)), kind_(std::move(kind)) {
     if (!retriever_) {
         throw std::invalid_argument("规则检索后端不能为空。");
     }
@@ -125,6 +126,9 @@ void Materials::load(const std::string& actor, std::vector<RuleSource> sources) 
     // 先更新索引；后端失败时旧原文不变，成功后的交换不会抛异常。
     retriever_->replace(next);
     passages_.swap(next);
+    nlohmann::json loaded = nlohmann::json::array();
+    for (const auto& source : sources) loaded.push_back({{"source", source.name}, {"text", source.text}});
+    record(records_, "materials_loaded", {{"actor", actor}, {"kind", kind_}, {"sources", loaded}});
 }
 
 std::vector<std::string> Materials::sources(const std::string& actor) const {
@@ -142,6 +146,9 @@ std::vector<std::string> Materials::sources(const std::string& actor) const {
 
 std::vector<RuleExcerpt> Materials::search(const std::string& actor,
                                          const std::string& query, int limit) const {
+    record(records_, "retrieval_requested", {{"actor", actor}, {"kind", kind_},
+           {"query", query}, {"limit", limit}});
+    try {
     if (!authorization_.allows_read(actor)) {
         throw std::runtime_error("没有读取资料的权限。");
     }
@@ -179,7 +186,20 @@ std::vector<RuleExcerpt> Materials::search(const std::string& actor,
         }
         result.push_back(std::move(passage));
     }
+    nlohmann::json excerpts = nlohmann::json::array();
+    for (const auto& p : result) {
+        excerpts.push_back({{"source", p.source}, {"chapter", p.chapter},
+            {"first_line", p.first_line}, {"last_line", p.last_line},
+            {"text", p.text}, {"truncated", p.truncated}});
+    }
+    record(records_, "retrieval_result", {{"actor", actor}, {"kind", kind_},
+           {"query", query}, {"excerpts", excerpts}, {"ok", true}});
     return result;
+    } catch (const std::exception& error) {
+        record(records_, "retrieval_result", {{"actor", actor}, {"kind", kind_},
+               {"query", query}, {"ok", false}, {"error", error.what()}});
+        throw;
+    }
 }
 
 }  // namespace coctrpg

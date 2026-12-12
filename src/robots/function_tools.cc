@@ -148,6 +148,12 @@ std::vector<ToolDefinition> ToolRobot::definitions() const {
         {"roll_dice", "真实掷骰。返回每颗骰点与总值，不裁定成功等级。",
          schema({{"count", kInteger}, {"sides", kInteger}, {"modifier", kInteger}},
                 {"count", "sides", "modifier"}).dump()},
+        {"record_check", "记录你作出的鉴定，不自动裁定成功。必须引用本轮成功的 roll_dice 调用 ID，"
+                         "提供真实角色字段、难度、结论和规则依据。返回真实角色值和骰点用于核对；"
+                         "结论仍是你的判断。公开鉴定前调用，未找到规则时如实填写 basis。",
+         schema({{"id", kString}, {"field", kString}, {"roll_call_id", kString},
+                 {"difficulty", kString}, {"conclusion", kString}, {"basis", kString}},
+                {"id", "field", "roll_call_id", "difficulty", "conclusion", "basis"}).dump()},
         {"list_characters", "列出自己有权读取的角色卡 ID 与名称。",
          schema(Json::object(), {}).dump()},
         {"read_character", "读取角色卡背景、当前数值、物品和状态标签；背景用于安排故事导入。",
@@ -201,6 +207,13 @@ std::vector<ToolDefinition> ToolRobot::definitions() const {
 }
 
 std::string ToolRobot::execute(const ToolContext& context, const ToolCall& call) {
+    Recorder::Scope scope({{"actor", context.actor}, {"group", context.group},
+                           {"turn", context.turn}, {"call_id", call.id}, {"tool", call.name}});
+    record(chat_.records(), "tool_requested",
+           {{"id", call.id}, {"name", call.name}, {"arguments", call.arguments}});
+    bool deduplicated = false;
+    bool logged = false;
+    try {
     chat_.require_access(context.actor, ChatOperation::read, context.group);
     chat_.require_access(context.actor, ChatOperation::write, context.group);
     chat_.require_access(participant_id_, ChatOperation::read, context.group);
@@ -212,9 +225,14 @@ std::string ToolRobot::execute(const ToolContext& context, const ToolCall& call)
     const auto canonical = args.is_discarded() ? call.arguments : args.dump();
     const auto key = std::make_tuple(context.actor, context.group, context.turn, call.id);
     auto found = function_executions_.find(key);
+    deduplicated = found != function_executions_.end();
     if (found != function_executions_.end() &&
         (found->second.name != call.name || found->second.arguments != canonical)) {
-        return Json{{"ok", false}, {"error", "同一工具调用 id 的名称或参数发生变化，拒绝执行。"}}.dump();
+        const auto result = Json{{"ok", false}, {"error", "同一工具调用 id 的名称或参数发生变化，拒绝执行。"}};
+        record(chat_.records(), "tool_result", {{"id", call.id}, {"name", call.name},
+               {"arguments", call.arguments}, {"result", result}, {"ok", false},
+               {"deduplicated", true}});
+        return result.dump();
     }
     if (found == function_executions_.end()) {
         FunctionExecution execution{call.name, canonical, {}, std::nullopt};
@@ -231,8 +249,14 @@ std::string ToolRobot::execute(const ToolContext& context, const ToolCall& call)
         }
     }
     auto& execution = found->second;
+    const auto data = Json::parse(execution.result);
+    record(chat_.records(), "tool_result", {{"id", call.id}, {"name", call.name},
+           {"arguments", call.arguments}, {"result", data}, {"ok", data.at("ok")},
+           {"deduplicated", deduplicated}});
+    logged = true;
     // 查询资料可能包含未公开的人物背景或主持秘密，只作为 tool 消息返回。
     const bool private_result = call.name == "read_character" ||
+                                call.name == "record_check" ||
                                 call.name == "search_rules" || call.name == "search_scenario" ||
                                 call.name == "read_progress" ||
                                 call.name == "update_progress" || call.name == "remove_progress";
@@ -244,6 +268,12 @@ std::string ToolRobot::execute(const ToolContext& context, const ToolCall& call)
                          Json::parse(execution.result)));
     }
     return execution.result;
+    } catch (const std::exception& error) {
+        record(chat_.records(), logged ? "tool_delivery_failed" : "tool_result",
+               {{"id", call.id}, {"name", call.name}, {"arguments", call.arguments},
+                {"ok", false}, {"deduplicated", deduplicated}, {"error", error.what()}});
+        throw;
+    }
 }
 
 std::string ToolRobot::execute_function(const ToolContext& context, const ToolCall& call) {
@@ -263,6 +293,26 @@ std::string ToolRobot::execute_function(const ToolContext& context, const ToolCa
                                             args.at("sides").get<int>(),
                                             args.at("modifier").get<int>()});
         result = {{"rolls", roll.rolls}, {"total", roll.total}};
+    } else if (call.name == "record_check") {
+        const auto id = args.at("id").get<std::string>();
+        const auto field = args.at("field").get<std::string>();
+        const auto card = characters_.read(actor, id);
+        const auto value = card.values.find(field);
+        if (value == card.values.end()) throw std::invalid_argument("角色卡没有该鉴定字段。");
+        const auto roll = function_executions_.find(std::make_tuple(
+            actor, context.group, context.turn, args.at("roll_call_id").get<std::string>()));
+        if (roll == function_executions_.end() || roll->second.name != "roll_dice" ||
+            !Json::parse(roll->second.result).value("ok", false)) {
+            throw std::invalid_argument("鉴定必须关联本轮已经成功执行的 roll_dice。");
+        }
+        result = {{"assessment_author", "ai"}, {"rules_verified_by_program", false},
+                  {"character_id", id}, {"field", field}, {"actual_value", value->second},
+                  {"roll_call_id", args.at("roll_call_id")},
+                  {"dice_request", Json::parse(roll->second.arguments)},
+                  {"dice_result", Json::parse(roll->second.result).at("data")},
+                  {"difficulty", args.at("difficulty")}, {"conclusion", args.at("conclusion")},
+                  {"basis", args.at("basis")}};
+        record(chat_.records(), "ai_check", result);
     } else if (call.name == "list_characters") {
         result = Json::array();
         for (const auto& card : characters_.list(actor)) {

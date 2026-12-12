@@ -1,5 +1,7 @@
 #pragma once
 
+#include "coctrpg/record.h"
+
 #include <cstdint>
 #include <map>
 #include <string>
@@ -30,7 +32,12 @@ struct ChatMessage {
     GroupId group_id = 0;
     std::string sender_id;
     std::string text;
+    RecordStamp stamp{};
 };
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Participant, id, name, type, active)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ChatGroup, id, name, members, history_version)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ChatMessage, id, group_id, sender_id, text, stamp)
 
 enum class ChatOperation {
     create_group, read, write, manage_members, clear_history, manage_participants
@@ -57,7 +64,11 @@ public:
 // 通用本地聊天；权限实现由调用方注入，不理解 KP/PL。
 class Chat {
 public:
-    explicit Chat(ChatAuthorization& authorization);
+    explicit Chat(ChatAuthorization& authorization, Records records = {});
+    const Records& records() const { return records_; }
+    // 可信生命周期入口；恢复不发送消息、不触发权限回调。
+    nlohmann::json save_state() const;
+    void restore_state(const nlohmann::json& state);
 
     // 参与者登记属于可信应用管理入口。
     void add_participant(Participant participant);
@@ -90,6 +101,7 @@ private:
     void require_active_participant(const std::string& id) const;
 
     ChatAuthorization& authorization_;
+    Records records_;
     std::map<std::string, Participant> participants_;
     std::map<GroupId, ChatGroup> groups_;
     std::map<GroupId, std::vector<ChatMessage>> messages_;

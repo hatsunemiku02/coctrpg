@@ -1,5 +1,7 @@
 #pragma once
 
+#include "coctrpg/record.h"
+
 #include <map>
 #include <string>
 #include <vector>
@@ -16,6 +18,8 @@ struct CharacterCard {
     std::string background{};
 };
 
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(CharacterCard, id, name, values, items, tags, background)
+
 enum class CharacterOperation { create, read, write };
 
 class CharacterAuthorization {
@@ -28,7 +32,9 @@ public:
 
 class CharacterManager {
 public:
-    explicit CharacterManager(CharacterAuthorization& authorization);
+    explicit CharacterManager(CharacterAuthorization& authorization, Records records = {});
+    nlohmann::json save_state() const;
+    void restore_state(const std::string& actor, const nlohmann::json& state);
 
     void create(const std::string& actor, CharacterCard card);
     CharacterCard read(const std::string& actor, const std::string& id) const;
@@ -48,6 +54,7 @@ private:
     const CharacterCard& find(const std::string& id) const;
 
     CharacterAuthorization& authorization_;
+    Records records_;
     std::map<std::string, CharacterCard> characters_;
 };
 

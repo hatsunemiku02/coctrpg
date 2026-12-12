@@ -1,4 +1,5 @@
 #include "coctrpg/tool_robot.h"
+#include "state.h"
 
 #include <algorithm>
 #include <charconv>
@@ -83,9 +84,16 @@ std::optional<RobotReply> ToolRobot::handle(GroupId group_id,
     if (command != "/roll" && command != "/card") {
         return std::nullopt;
     }
+    Recorder::Scope scope({{"actor", found->sender_id}, {"group", group_id},
+                           {"message_id", message_id}, {"tool", command}});
+    record(chat_.records(), "tool_requested", {{"id", std::to_string(message_id)},
+           {"name", command}, {"arguments", found->text}, {"source", "human"}});
+    bool logged = false;
+    try {
     // 不能回复时先停止，避免状态已改变却无人能看到结果。
     chat_.require_access(participant_id_, ChatOperation::write, group_id);
     auto cached = executions_.find(message_id);
+    const auto deduplicated = cached != executions_.end();
     if (cached == executions_.end()) {
         Execution execution;
         try {
@@ -101,11 +109,24 @@ std::optional<RobotReply> ToolRobot::handle(GroupId group_id,
         cached = executions_.emplace(message_id, std::move(execution)).first;
     }
     auto& execution = cached->second;
+    record(chat_.records(), "tool_result", {{"id", std::to_string(message_id)},
+           {"name", command}, {"arguments", found->text}, {"source", "human"},
+           {"ok", execution.success}, {"deduplicated", deduplicated},
+           {"result", {{"text", execution.text},
+                       {"character_json", execution.character_json ?
+                            nlohmann::json(*execution.character_json) : nlohmann::json{}}}}});
+    logged = true;
     // 先保留执行结果；聊天发送失败时下次只重发回复。
     if (!execution.reply) {
         execution.reply = chat_.send_message(participant_id_, group_id, execution.text);
     }
     return RobotReply{*execution.reply, execution.success, execution.character_json};
+    } catch (const std::exception& error) {
+        record(chat_.records(), logged ? "tool_delivery_failed" : "tool_result",
+               {{"id", std::to_string(message_id)}, {"name", command},
+                {"arguments", found->text}, {"ok", false}, {"error", error.what()}});
+        throw;
+    }
 }
 
 ToolRobot::Execution ToolRobot::execute(const ChatMessage& message) {
@@ -180,6 +201,53 @@ ToolRobot::Execution ToolRobot::execute(const ChatMessage& message) {
             "未知角色卡操作。支持 create、import、show、change、items、tags。");
     }
     return result;
+}
+
+nlohmann::json ToolRobot::save_state() const {
+    using Json = nlohmann::json;
+    Json commands = Json::array(), functions = Json::array();
+    for (const auto& item : executions_) {
+        const auto& e = item.second;
+        commands.push_back({{"id", item.first}, {"text", e.text}, {"success", e.success},
+            {"character_json", e.character_json ? Json(*e.character_json) : Json{}},
+            {"reply", e.reply ? Json(*e.reply) : Json{}}});
+    }
+    for (const auto& item : function_executions_) {
+        const auto& e = item.second;
+        functions.push_back({{"actor", std::get<0>(item.first)}, {"group", std::get<1>(item.first)},
+            {"turn", std::get<2>(item.first)}, {"id", std::get<3>(item.first)},
+            {"name", e.name}, {"arguments", e.arguments}, {"result", e.result},
+            {"reply", e.reply ? Json(*e.reply) : Json{}}});
+    }
+    return {{"commands", commands}, {"functions", functions}};
+}
+void ToolRobot::restore_state(const nlohmann::json& value) {
+    executions_.clear();
+    function_executions_.clear();
+    state::require(value.at("commands").is_array() && value.at("functions").is_array());
+    for (const auto& item : value.at("commands")) {
+        Execution e;
+        e.text = item.at("text").get<std::string>();
+        e.success = item.at("success").get<bool>();
+        if (!item.at("character_json").is_null()) e.character_json = item.at("character_json").get<std::string>();
+        if (!item.at("reply").is_null()) e.reply = item.at("reply").get<ChatMessage>();
+        const auto id = state::integer(item.at("id"));
+        state::require(id > 0 && executions_.emplace(id, std::move(e)).second);
+    }
+    for (const auto& item : value.at("functions")) {
+        FunctionExecution e{item.at("name").get<std::string>(), item.at("arguments").get<std::string>(),
+                            item.at("result").get<std::string>(), std::nullopt};
+        if (!item.at("reply").is_null()) e.reply = item.at("reply").get<ChatMessage>();
+        const auto result = nlohmann::json::parse(e.result);
+        state::require(result.is_object() && result.at("ok").is_boolean());
+        const auto key = std::make_tuple(item.at("actor").get<std::string>(),
+            state::integer(item.at("group")), state::integer(item.at("turn")),
+            item.at("id").get<std::string>());
+        chat_.participant(std::get<0>(key));
+        state::require(std::get<1>(key) > 0 && std::get<2>(key) > 0 &&
+                       state::text(std::get<3>(key)) &&
+                       function_executions_.emplace(key, std::move(e)).second);
+    }
 }
 
 }  // namespace coctrpg

@@ -28,7 +28,7 @@ public:
 // 程序持有的当前事实；与聊天历史独立，不自动裁定规则或推进剧情。
 class Progress {
 public:
-    explicit Progress(ProgressAuthorization& authorization);
+    explicit Progress(ProgressAuthorization& authorization, Records records = {});
     std::vector<ProgressFact> read(const std::string& actor, GroupId group) const;
     void update(const std::string& actor, ProgressFact fact);
     void remove(const std::string& actor, const std::string& id);
@@ -42,6 +42,7 @@ private:
     void validate(const std::map<std::string, ProgressFact>& facts) const;
 
     ProgressAuthorization& authorization_;
+    Records records_;
     std::map<std::string, ProgressFact> facts_;
 };
 

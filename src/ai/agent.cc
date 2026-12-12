@@ -1,6 +1,7 @@
 #include "coctrpg/agent.h"
 
 #include "ai/model_client.h"
+#include "state.h"
 
 #include <nlohmann/json.hpp>
 
@@ -120,12 +121,12 @@ void add_tokens(std::optional<std::uint64_t>& total,
 // packaged_task 的 future 可以立即销毁；取消不等待网络线程。
 std::future<ModelReply> send(std::shared_ptr<ModelClient> client,
                             std::vector<Message> messages,
-                            std::vector<ToolDefinition> definitions, int output) {
+                            std::vector<ToolDefinition> definitions, int output, Json context) {
     auto ticket = std::make_shared<RequestTicket>();
     std::packaged_task<ModelReply()> task(
         [ticket = std::move(ticket), client = std::move(client), messages = std::move(messages),
-         definitions = std::move(definitions), output] {
-            return client->complete(messages, definitions, output);
+         definitions = std::move(definitions), output, context = std::move(context)] {
+            return client->complete(messages, definitions, output, context);
         });
     auto result = task.get_future();
     std::thread(std::move(task)).detach();
@@ -174,11 +175,12 @@ struct Agent::Session {
     std::unique_ptr<Turn> turn;
 };
 
-Agent::Agent(std::string participant_id, AgentConfig config, FunctionTools* tools)
+Agent::Agent(std::string participant_id, AgentConfig config, FunctionTools* tools, Records records)
     : participant_id_(std::move(participant_id)),
       system_prompt_(std::move(config.system_prompt)),
       context_(std::move(config.context)),
-      client_(std::make_shared<ModelClient>(std::move(config.model))),
+      client_(std::make_shared<ModelClient>(std::move(config.model), records)),
+      records_(std::move(records)),
       tools_(tools),
       max_requests_(config.max_requests),
       max_tool_calls_(config.max_tool_calls),
@@ -206,6 +208,9 @@ Agent::Agent(std::string participant_id, AgentConfig config, FunctionTools* tool
 Agent::~Agent() = default;
 
 void Agent::cancel(GroupId group) const {
+    if (sessions_.count(group)) {
+        record(records_, "agent_cancelled", {{"actor", participant_id_}, {"group", group}});
+    }
     sessions_.erase(group);
 }
 
@@ -247,8 +252,11 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         session.turn->anchor = session.turn->history.empty()
                                    ? 0 : session.turn->history.back().id;
         session.turn->extra_prompt = extra_prompt;
+        record(records_, "turn_started", {{"actor", participant_id_}, {"group", group_id},
+               {"turn", session.turn->anchor}, {"extra_prompt", extra_prompt}});
     }
     auto& turn = *session.turn;
+    Recorder::Scope scope({{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor}});
     auto definitions = tools_ ? tools_->definitions() : std::vector<ToolDefinition>{};
     definitions.push_back(finish_definition());
 
@@ -268,6 +276,8 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             }
             session.summary = std::move(reply.text);
             session.summary_until = turn.summarizing_until;
+            record(records_, "summary_updated", {{"summary", session.summary},
+                   {"summary_until", session.summary_until}});
             turn.summarizing_until = 0;
         } else if (reply.tool_calls.empty()) {
             turn.result.text = std::move(reply.text);
@@ -277,6 +287,9 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
                 reply.tool_calls.begin(), reply.tool_calls.end(),
                 [](const ToolCall& call) { return call.name == "finish_response"; });
             if (terminal != reply.tool_calls.end()) {
+                record(records_, "tool_requested", {{"id", terminal->id},
+                       {"name", terminal->name}, {"arguments", terminal->arguments}});
+                try {
                 if (reply.tool_calls.size() != 1) {
                     throw std::runtime_error("finish_response 必须单独调用，本批工具未执行。");
                 }
@@ -284,6 +297,15 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
                 turn.result.text = std::move(finish.first);
                 turn.result.wait = std::move(finish.second);
                 turn.finished = true;
+                record(records_, "tool_result", {{"id", terminal->id}, {"name", terminal->name},
+                       {"arguments", terminal->arguments}, {"ok", true}, {"deduplicated", false},
+                       {"result", {{"text", turn.result.text}, {"wait", *turn.result.wait}}}});
+                } catch (const std::exception& error) {
+                    record(records_, "tool_result", {{"id", terminal->id}, {"name", terminal->name},
+                           {"arguments", terminal->arguments}, {"ok", false},
+                           {"deduplicated", false}, {"error", error.what()}});
+                    throw;
+                }
             } else {
                 if (reply.tool_calls.size() >
                     static_cast<std::size_t>(max_tool_calls_ - turn.tool_count)) {
@@ -313,6 +335,8 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             chat.send_message(participant_id_, group_id, turn.result.text);
         }
         auto result = std::move(turn.result);
+        record(records_, "turn_finished", {{"text", result.text},
+               {"wait", result.wait ? Json(*result.wait) : Json{}}});
         session.turn.reset();
         return result;
     }
@@ -419,9 +443,43 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         throw std::runtime_error("本轮模型请求达到上限；已执行结果保留，请核对后 /reset 开启新轮次。");
     }
     turn.pending = send(client_, std::move(messages), std::move(definitions),
-                        turn.summarizing_until ? summary_tokens_ : max_output_tokens_);
+                        turn.summarizing_until ? summary_tokens_ : max_output_tokens_,
+                        {{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor},
+                         {"purpose", turn.summarizing_until ? "summary" : "response"},
+                         {"attempt", turn.requests + 1}});
     ++turn.requests;
     return std::nullopt;
+}
+
+nlohmann::json Agent::save_state() const {
+    Json sessions = Json::array();
+    for (const auto& item : sessions_) {
+        state::require(!item.second->turn, "AI 有未完成轮次，不能保存完整存档。");
+        sessions.push_back({{"group", item.first}, {"version", item.second->history_version},
+                           {"summary", item.second->summary},
+                           {"summary_until", item.second->summary_until}});
+    }
+    return {{"identity", client_->identity()}, {"sessions", sessions}};
+}
+void Agent::restore_state(const Json& value, const Chat& chat) {
+    state::require(value.at("identity") == client_->identity(), "存档的 AI 模型身份与当前配置不匹配。");
+    state::require(value.at("sessions").is_array());
+    sessions_.clear();
+    for (const auto& item : value.at("sessions")) {
+        const auto group = state::integer(item.at("group"));
+        const auto current = chat.group(participant_id_, group);
+        auto session = std::make_unique<Session>();
+        session->history_version = state::integer(item.at("version"));
+        session->summary_until = state::integer(item.at("summary_until"));
+        session->summary = item.at("summary").get<std::string>();
+        const auto history = chat.messages(participant_id_, group);
+        state::require(current.history_version == session->history_version &&
+            (session->summary_until == 0 ||
+             std::any_of(history.begin(), history.end(), [&](const auto& m) {
+                 return m.id == session->summary_until;
+             })) && (session->summary_until == 0 || !session->summary.empty()) &&
+            sessions_.emplace(group, std::move(session)).second);
+    }
 }
 
 }  // namespace coctrpg::ai

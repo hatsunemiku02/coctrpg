@@ -19,13 +19,16 @@ struct Message {
 
 class ModelClient {
 public:
-    explicit ModelClient(ModelConfig config);
+    explicit ModelClient(ModelConfig config, Records records = {});
     ModelReply complete(const std::vector<Message>& messages,
                         const std::vector<ToolDefinition>& tools = {},
-                        int max_output_tokens = 0) const;
+                        int max_output_tokens = 0,
+                        nlohmann::json context = nlohmann::json::object()) const;
+    nlohmann::json identity() const;
 
 private:
     ModelConfig config_;
+    Records records_;
 };
 
 }  // namespace coctrpg::ai

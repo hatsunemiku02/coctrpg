@@ -15,6 +15,7 @@
 namespace coctrpg {
 
 struct GameConfig {
+    Records records;
     Participant kp{"kp", "KP", ParticipantType::human};
     Participant pl{"player", "玩家", ParticipantType::human};
     std::optional<AgentConfig> kp_agent;
@@ -46,6 +47,9 @@ public:
                          std::optional<AgentConfig> config = std::nullopt);
     void remove_participant(const std::string& actor, const std::string& id);
     void transfer_admin(const std::string& actor, const std::string& new_admin_id);
+    nlohmann::json save_state(const std::string& actor) const;
+    // 在候选 Game 上调用，成功后由入口替换当前实例。
+    void restore_state(const nlohmann::json& state);
 
     // 声明顺序保证权限对象比依赖它们的模块更晚析构。
     ChatPermissions chat_permissions;

@@ -14,6 +14,8 @@ struct ModelConfig {
     std::string name;
     std::string api_key;
     int timeout_seconds = 60;
+    // 当前模型适用单价；未知时留空，禁止猜测价格。
+    nlohmann::json pricing = nlohmann::json::object();
 };
 
 struct AgentConfig {
@@ -34,6 +36,8 @@ struct WaitCondition {
     int quiet_ms = 2000;
     int max_wait_ms = 15000;
 };
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(WaitCondition, participants, quiet_ms, max_wait_ms)
 
 struct ToolResult {
     ToolCall call;

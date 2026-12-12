@@ -23,6 +23,7 @@ public:
 private:
     void start();
     void save(const std::filesystem::path& directory);
+    void load(const std::filesystem::path& directory);
     void reply(const std::string& id, const std::string& extra_prompt = {});
     std::vector<ResponseEvent> poll_responses(Input* terminal = nullptr);
     std::vector<ResponseEvent> wait_responses();
@@ -34,7 +35,9 @@ private:
     void progress_command(const std::vector<std::string>& args);
     bool command(const std::vector<std::string>& args);
 
-    Game game_;
+    Records records_;
+    std::unique_ptr<Game> game_;
+    bool local_;
     std::filesystem::path config_path_;
     std::string actor_;
     GroupId group_;

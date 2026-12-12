@@ -17,12 +17,17 @@ struct GroupAccess {
     bool manage_members = false;
 };
 
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ChatActions, create_groups, clear_history)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(GroupAccess, read, write, manage_members)
+
 class ChatPermissions : public ChatAuthorization {
 public:
     ChatPermissions(const std::string& admin_id, const std::string& kp_id);
     void set_actions(const std::string& actor, ChatActions actions);
     void grant_group(const std::string& actor, GroupId group, GroupAccess access);
     void revoke_participant(const std::string& actor);
+    nlohmann::json save_state() const;
+    void restore_state(const nlohmann::json& state);
 
     bool allows(const std::string& actor, ChatOperation operation,
                 GroupId group) const override;

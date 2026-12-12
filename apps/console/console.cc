@@ -61,12 +61,11 @@ Integer number(const std::string& text) {
     return result;
 }
 
-GameConfig game_config(bool local, const std::filesystem::path& config_path) {
-    if (local) {
-        return {};
-    }
-    auto config = load_config(config_path);
-    std::cout << "模型：" << config.kp_agent->model.name << "\n";
+GameConfig game_config(bool local, const std::filesystem::path& config_path,
+                       Records records) {
+    auto config = local ? GameConfig{} : load_config(config_path);
+    config.records = std::move(records);
+    if (config.kp_agent) std::cout << "模型：" << config.kp_agent->model.name << "\n";
     return config;
 }
 
@@ -167,8 +166,10 @@ void Console::print_help() {
         << "/start                          管理员请 AI KP 导入角色并开始主持\n"
         << "/reply [AI的ID] [case名称]      请求 AI 回应，指定 case 仅管理员可用\n"
         << "/wait                           等待已积累和排队的 AI 回复完成\n"
-        << "/save [目录]                    自动整理进度并保存全部角色卡（管理员）\n"
+        << "/save [目录]                    自动整理进度并保存完整游戏（管理员）\n"
         << "  默认目录 data/save；自动等待完成，无需另输 /reply 或 /wait。\n"
+        << "/load [目录]                    恢复完整游戏，默认 data/save（管理员）\n"
+        << "/stats [日志文件或目录]         查看真实用量与按付费估算费用（管理员）\n"
         << "/reset                          清空当前群历史\n"
         << "/roll 数量 面数 [修正项]        向群内工具机器人请求真实掷骰\n"
         << "/card create ID 名称 [字段=值 ...]  创建角色卡\n"
@@ -198,18 +199,21 @@ void Console::print_help() {
         << "主群默认有工具机器人 tools；其他群可用 /invite tools 邀请。\n"
         << "工具命令不自动请求 AI，执行后可用 /reply 让 AI 读取结果。\n"
         << "真人 KP 模式由 KP 管理游戏；AI KP 模式由真人 PL 管理。\n"
-        << "/save 保存角色卡与进度 JSON；聊天、群、战斗和骰点记录不在存档内。\n";
+        << "对话与行为日志自动保存到 data/logs；/save 保存全部历史与游戏状态。\n";
 }
 
 Console::Console(bool local, const std::filesystem::path& config_path)
-    : game_(game_config(local, config_path)),
+    : records_(std::make_shared<Recorder>("data/logs")),
+      game_(std::make_unique<Game>(game_config(local, config_path, records_))),
+      local_(local),
       config_path_(std::filesystem::absolute(config_path)),
-      actor_(game_.admin_id()),
-      group_(game_.main_group_id()) {
+      actor_(game_->admin_id()),
+      group_(game_->main_group_id()) {
     std::cout << "CoC TRPG · " << (local ? "本地真人模式" : "AI KP 模式") << "\n"
-              << "当前真人 " << actor_ << "，管理员 " << game_.admin_id()
+              << "当前真人 " << actor_ << "，管理员 " << game_->admin_id()
               << "，当前群 " << group_ << "；/help 查看命令。\n"
-              << "已加载规则来源：" << game_.materials.sources(actor_).size() << "\n";
+              << "已加载规则来源：" << game_->materials.sources(actor_).size() << "\n"
+              << "日志目录：" << records_->directory().string() << "\n";
     if (!local) {
         std::cout << "准备好角色卡后，管理员输入 /start，由 AI KP 先开场。\n";
     }
@@ -239,6 +243,8 @@ void Console::run(const std::vector<std::string>& startup_commands) {
             continue;
         }
         try {
+            Recorder::Scope scope({{"actor", actor_}, {"group", group_}, {"source", "console"}});
+            record(records_, "console_input", {{"text", input}});
             if (input.front() == '/') {
                 std::istringstream stream(input);
                 std::string cmd;
@@ -252,26 +258,28 @@ void Console::run(const std::vector<std::string>& startup_commands) {
                 send(input);
             }
         } catch (const std::exception& error) {
+            record(records_, "console_error", {{"actor", actor_}, {"group", group_}, {"error", error.what()}});
             std::cerr << "操作失败：" << error.what() << "\n";
         }
     }
-    std::cout << "\n已退出。聊天历史与战斗记录仅保存在内存中。\n";
+    record(records_, "console_exited");
+    std::cout << "\n已退出。对话和行为日志已落盘；继续游戏请先 /save，再 /load。\n";
 }
 
 void Console::start() {
-    if (actor_ != game_.admin_id()) {
+    if (actor_ != game_->admin_id()) {
         throw std::runtime_error("只有真人管理员可以开始跑团。");
     }
-    const auto& kp = game_.chat.participant(game_.kp_id());
+    const auto& kp = game_->chat.participant(game_->kp_id());
     if (kp.type != ParticipantType::ai) {
         throw std::runtime_error("当前 KP 是真人，请由 KP 直接开始对话。");
     }
-    game_.chat.require_access(actor_, ChatOperation::write, group_);
-    game_.chat.require_access(kp.id, ChatOperation::read, group_);
-    game_.chat.require_access(kp.id, ChatOperation::write, group_);
-    game_.chat.require_access(game_.tool_robot.participant_id(), ChatOperation::read, group_);
-    game_.chat.require_access(game_.tool_robot.participant_id(), ChatOperation::write, group_);
-    const auto history = game_.chat.messages(actor_, group_);
+    game_->chat.require_access(actor_, ChatOperation::write, group_);
+    game_->chat.require_access(kp.id, ChatOperation::read, group_);
+    game_->chat.require_access(kp.id, ChatOperation::write, group_);
+    game_->chat.require_access(game_->tool_robot.participant_id(), ChatOperation::read, group_);
+    game_->chat.require_access(game_->tool_robot.participant_id(), ChatOperation::write, group_);
+    const auto history = game_->chat.messages(actor_, group_);
     if (std::any_of(history.begin(), history.end(), [&](const ChatMessage& message) {
             return message.sender_id == kp.id;
         })) {
@@ -284,7 +292,7 @@ void Console::start() {
             return message.text == "/start";
         })) {
         extra_prompt = load_case_prompt(config_path_, "start");
-        game_.chat.send_message(actor_, group_, "/start");
+        game_->chat.send_message(actor_, group_, "/start");
     }
     std::cout << "请 AI KP 读取角色与剧本，安排导入并开始主持。\n";
     try {
@@ -296,38 +304,38 @@ void Console::start() {
 }
 
 void Console::reply(const std::string& id, const std::string& extra_prompt) {
-    game_.responses.request(actor_, id, group_, extra_prompt);
+    game_->responses.request(actor_, id, group_, extra_prompt);
     std::cout << "AI 回复请求已排队（群 " << group_ << "，" << id << "）。\n";
 }
 
 void Console::save(const std::filesystem::path& directory) {
-    if (actor_ != game_.admin_id()) {
+    if (actor_ != game_->admin_id()) {
         throw std::runtime_error("只有真人管理员可以保存存档。");
     }
-    game_.chat.require_access(actor_, ChatOperation::read, group_);
+    game_->chat.require_access(actor_, ChatOperation::read, group_);
     // 在调用模型前确认导出权限与目标目录。
-    game_.progress.save(actor_);
+    game_->progress.save(actor_);
     if (directory.empty()) {
         throw std::invalid_argument("存档目录不能为空。");
     }
     std::filesystem::create_directories(directory / "characters");
-    const auto& kp = game_.chat.participant(game_.kp_id());
+    const auto& kp = game_->chat.participant(game_->kp_id());
     if (kp.type == ParticipantType::ai) {
-        game_.chat.require_access(actor_, ChatOperation::write, group_);
-        game_.chat.require_access(kp.id, ChatOperation::read, group_);
-        game_.chat.require_access(kp.id, ChatOperation::write, group_);
+        game_->chat.require_access(actor_, ChatOperation::write, group_);
+        game_->chat.require_access(kp.id, ChatOperation::read, group_);
+        game_->chat.require_access(kp.id, ChatOperation::write, group_);
         const auto prompt = load_case_prompt(config_path_, "save");
         std::cout << "正在等待已有回复并整理存档，请稍候……\n";
         wait_responses();
-        if (game_.responses.has_unfinished(kp.id, group_)) {
+        if (game_->responses.has_unfinished(kp.id, group_)) {
             // 失败轮次先沿用原 case 续接，不能用保存提示覆盖旧任务。
             reply(kp.id);
             wait_responses();
-            if (game_.responses.has_unfinished(kp.id, group_)) {
+            if (game_->responses.has_unfinished(kp.id, group_)) {
                 throw std::runtime_error("已有 AI 轮次未完成，未写入存档；可再次 /save 重试。");
             }
         }
-        game_.chat.send_message(actor_, group_, "/save");
+        game_->chat.send_message(actor_, group_, "/save");
         reply(kp.id, prompt);
         const auto events = wait_responses();
         const auto completed = std::find_if(events.begin(), events.end(),
@@ -356,32 +364,62 @@ void Console::save(const std::filesystem::path& directory) {
         std::cout << "真人 KP 模式：保存程序中已有的进度与角色卡。\n";
     }
     std::vector<std::pair<std::filesystem::path, std::string>> files;
-    for (const auto& card : game_.characters.list(actor_)) {
+    const auto state = game_->save_state(actor_);
+    for (const auto& card : game_->characters.list(actor_)) {
         files.emplace_back(std::filesystem::path("characters") / card_filename(card.id),
-                           game_.characters.save(actor_, card.id));
+                           game_->characters.save(actor_, card.id));
     }
     const auto cards = files.size();
-    files.emplace_back("progress.json", game_.progress.save(actor_));
+    files.emplace_back("progress.json", game_->progress.save(actor_));
+    // 最后替换完整状态文件；其他导出文件不作为恢复依据。
+    files.emplace_back("game.json", state.dump(2));
     write_save(directory, files);
-    std::cout << "保存完成：" << directory.string() << "（" << cards << " 张角色卡及跑团进度）。\n"
+    record(records_, "game_saved", {{"directory", std::filesystem::absolute(directory).string()},
+           {"file", "game.json"}, {"cards", cards}});
+    std::cout << "保存完成：" << directory.string() << "（" << cards << " 张角色卡及完整游戏状态）。\n"
               << "可输入 /quit 退出。\n";
+}
+
+void Console::load(const std::filesystem::path& directory) {
+    if (actor_ != game_->admin_id()) throw std::runtime_error("只有真人管理员可以加载存档。");
+    if (game_->responses.has_work()) throw std::runtime_error("请先 /wait 完成已有 AI 回复。");
+    const auto state = nlohmann::json::parse(read_file((directory / "game.json").string()));
+    std::unique_ptr<Game> candidate;
+    {
+        Recorder::Scope scope({{"operation", "load_candidate"}, {"directory", directory.string()}});
+        candidate = std::make_unique<Game>(game_config(local_, config_path_, records_));
+        candidate->restore_state(state);
+    }
+    const auto actor = candidate->admin_id();
+    const auto group = candidate->main_group_id();
+    record(records_, "game_loaded", {{"directory", std::filesystem::absolute(directory).string()},
+           {"source_log_directory", state.value("log_directory", "")}});
+    game_.swap(candidate);
+    actor_ = actor;
+    group_ = group;
+    {
+        Recorder::Scope scope({{"operation", "replaced_game_teardown"}});
+        candidate.reset();
+    }
+    std::cout << "完整存档已恢复，当前真人 " << actor_ << "，当前群 " << group_
+              << "；/history 查看原始历史。\n";
 }
 
 std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
     std::map<GroupId, std::uint64_t> before;
-    for (const auto& group : game_.chat.groups(actor_)) {
-        const auto history = game_.chat.messages(actor_, group.id);
+    for (const auto& group : game_->chat.groups(actor_)) {
+        const auto history = game_->chat.messages(actor_, group.id);
         before[group.id] = history.empty() ? 0 : history.back().id;
     }
-    auto events = game_.responses.poll();
+    auto events = game_->responses.poll();
     std::ostringstream output;
     std::ostringstream errors;
     for (const auto& group : before) {
-        for (const auto& message : game_.chat.messages(actor_, group.first)) {
+        for (const auto& message : game_->chat.messages(actor_, group.first)) {
             if (message.id > group.second &&
-                game_.chat.participant(message.sender_id).type == ParticipantType::robot) {
+                game_->chat.participant(message.sender_id).type == ParticipantType::robot) {
                 output << "\n[群 " << group.first << "] "
-                       << game_.chat.participant(message.sender_id).name << "：\n"
+                       << game_->chat.participant(message.sender_id).name << "：\n"
                        << message.text << "\n";
             }
         }
@@ -398,7 +436,7 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
             continue;
         }
         output << "\n[群 " << event.group << "] "
-               << game_.chat.participant(event.participant_id).name << "：\n"
+               << game_->chat.participant(event.participant_id).name << "：\n"
                << (event.reply.text.empty() ? "（本轮继续等待）" : event.reply.text)
                << "\n[耗时 " << event.reply.elapsed.count() << " ms";
         if (event.reply.prompt_tokens) {
@@ -426,7 +464,7 @@ std::vector<ResponseEvent> Console::wait_responses() {
         for (auto& event : batch) {
             events.push_back(std::move(event));
         }
-        if (!game_.responses.has_work()) {
+        if (!game_->responses.has_work()) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -435,18 +473,18 @@ std::vector<ResponseEvent> Console::wait_responses() {
 }
 
 void Console::send(const std::string& text) {
-    game_.chat.send_message(actor_, group_, text);
+    game_->chat.send_message(actor_, group_, text);
     std::cout << "消息已发送。\n";
 }
 
 std::optional<RobotReply> Console::send_tool_command(const std::string& text) {
-    const auto message = game_.chat.send_message(actor_, group_, text);
-    const auto group = game_.chat.group(actor_, group_);
+    const auto message = game_->chat.send_message(actor_, group_, text);
+    const auto group = game_->chat.group(actor_, group_);
     for (const auto& id : group.members) {
-        if (id == game_.tool_robot.participant_id()) {
-            auto result = game_.tool_robot.handle(group_, message.id);
+        if (id == game_->tool_robot.participant_id()) {
+            auto result = game_->tool_robot.handle(group_, message.id);
             if (result) {
-                std::cout << game_.chat.participant(id).name << "：\n"
+                std::cout << game_->chat.participant(id).name << "：\n"
                           << result->message.text << "\n";
             }
             return result;
@@ -486,18 +524,18 @@ void Console::combat_command(const std::vector<std::string>& args) {
     require_size(args, 2, args.size());
     if (args[1] == "start") {
         require_size(args, 3, args.size());
-        print_combat(game_.combat.start(
+        print_combat(game_->combat.start(
             actor_, std::vector<std::string>(args.begin() + 2, args.end())));
     } else if (args[1] == "next") {
         require_size(args, 2, 2);
-        print_combat(game_.combat.next(actor_));
+        print_combat(game_->combat.next(actor_));
     } else if (args[1] == "stop") {
         require_size(args, 2, 2);
-        game_.combat.stop(actor_);
+        game_->combat.stop(actor_);
         std::cout << "战斗已结束。\n";
     } else if (args[1] == "show") {
         require_size(args, 2, 2);
-        const auto combat = game_.combat.read(actor_);
+        const auto combat = game_->combat.read(actor_);
         if (combat) {
             print_combat(*combat);
         } else {
@@ -519,11 +557,11 @@ bool Console::command(const std::vector<std::string>& args) {
         print_help();
     } else if (cmd == "/people") {
         require_size(args, 1, 1);
-        for (const auto& person : game_.chat.participants()) {
+        for (const auto& person : game_->chat.participants()) {
             std::cout << person.id << " / " << person.name << " / "
                       << (person.type == ParticipantType::ai ? "AI" :
                           person.type == ParticipantType::robot ? "机器人" : "真人");
-            if (person.id == game_.admin_id()) {
+            if (person.id == game_->admin_id()) {
                 std::cout << " / 管理员";
             }
             std::cout << "\n";
@@ -533,19 +571,19 @@ bool Console::command(const std::vector<std::string>& args) {
         const auto role = args.size() == 3 || args[3] == "pl" ? GameRole::pl :
                           args[3] == "npc" ? GameRole::npc :
                           throw std::invalid_argument("角色必须是 pl 或 npc。");
-        game_.add_participant(actor_, {args[1], args[2], ParticipantType::human}, role);
+        game_->add_participant(actor_, {args[1], args[2], ParticipantType::human}, role);
         std::cout << "真人已添加：" << args[1] << "\n";
     } else if (cmd == "/kick") {
         require_size(args, 2, 2);
-        game_.remove_participant(actor_, args[1]);
+        game_->remove_participant(actor_, args[1]);
         std::cout << "参与者已移出游戏：" << args[1] << "\n";
     } else if (cmd == "/admin") {
         require_size(args, 2, 2);
-        game_.transfer_admin(actor_, args[1]);
-        std::cout << "当前管理员：" << game_.admin_id() << "\n";
+        game_->transfer_admin(actor_, args[1]);
+        std::cout << "当前管理员：" << game_->admin_id() << "\n";
     } else if (cmd == "/as") {
         require_size(args, 2, 2);
-        const auto& participant = game_.chat.participant(args[1]);
+        const auto& participant = game_->chat.participant(args[1]);
         if (!participant.active || participant.type != ParticipantType::human) {
             throw std::invalid_argument("真人入口只能切换为活动的真人身份。");
         }
@@ -553,7 +591,7 @@ bool Console::command(const std::vector<std::string>& args) {
         std::cout << "当前真人：" << actor_ << "；/groups 查看可读群，/use 切换。\n";
     } else if (cmd == "/groups") {
         require_size(args, 1, 1);
-        for (const auto& group : game_.chat.groups(actor_)) {
+        for (const auto& group : game_->chat.groups(actor_)) {
             std::cout << group.id << " / " << group.name << " /";
             for (const auto& member : group.members) {
                 std::cout << " " << member;
@@ -562,28 +600,28 @@ bool Console::command(const std::vector<std::string>& args) {
         }
     } else if (cmd == "/group") {
         require_size(args, 2, args.size());
-        group_ = game_.chat.create_group(
+        group_ = game_->chat.create_group(
             actor_, args[1], std::vector<std::string>(args.begin() + 2, args.end()));
         std::cout << "群已创建，当前群：" << group_ << "\n";
     } else if (cmd == "/use") {
         require_size(args, 2, 2);
         const auto target = number<GroupId>(args[1]);
-        const auto group = game_.chat.group(actor_, target);
+        const auto group = game_->chat.group(actor_, target);
         group_ = target;
         std::cout << "当前群：" << group_ << " / " << group.name << "\n";
     } else if (cmd == "/invite" || cmd == "/remove") {
         require_size(args, 2, 2);
         if (cmd == "/invite") {
-            game_.chat.add_member(actor_, group_, args[1]);
+            game_->chat.add_member(actor_, group_, args[1]);
         } else {
-            game_.chat.remove_member(actor_, group_, args[1]);
+            game_->chat.remove_member(actor_, group_, args[1]);
         }
         std::cout << "群成员已更新。\n";
     } else if (cmd == "/history") {
         require_size(args, 1, 1);
-        for (const auto& message : game_.chat.messages(actor_, group_)) {
+        for (const auto& message : game_->chat.messages(actor_, group_)) {
             std::cout << "#" << message.id << " "
-                      << game_.chat.participant(message.sender_id).name << "："
+                      << game_->chat.participant(message.sender_id).name << "："
                       << message.text << "\n";
         }
     } else if (cmd == "/start") {
@@ -592,18 +630,18 @@ bool Console::command(const std::vector<std::string>& args) {
     } else if (cmd == "/reply") {
         require_size(args, 1, 3);
         // 发起者也必须能读目标群，避免通过显示 AI 回复绕过读取权限。
-        game_.chat.group(actor_, group_);
+        game_->chat.group(actor_, group_);
         std::string extra_prompt;
         if (args.size() == 3) {
-            if (actor_ != game_.admin_id()) {
+            if (actor_ != game_->admin_id()) {
                 throw std::runtime_error("只有真人管理员可以指定 case 提示词。");
             }
             extra_prompt = load_case_prompt(config_path_, args[2]);
         }
-        reply(args.size() >= 2 ? args[1] : game_.kp_id(), extra_prompt);
+        reply(args.size() >= 2 ? args[1] : game_->kp_id(), extra_prompt);
     } else if (cmd == "/reset") {
         require_size(args, 1, 1);
-        game_.chat.clear_messages(actor_, group_);
+        game_->chat.clear_messages(actor_, group_);
         std::cout << "当前群历史已清空，AI 提示词、场景资料与已保存进度保留。\n";
     } else if (cmd == "/wait") {
         require_size(args, 1, 1);
@@ -614,6 +652,14 @@ bool Console::command(const std::vector<std::string>& args) {
                                std::filesystem::path("data/save"));
     } else if (cmd == "/rules") {
         rules_command(args);
+    } else if (cmd == "/load") {
+        require_size(args, 1, 2);
+        load(args.size() == 2 ? std::filesystem::path(args[1]) : std::filesystem::path("data/save"));
+    } else if (cmd == "/stats") {
+        require_size(args, 1, 2);
+        if (actor_ != game_->admin_id()) throw std::runtime_error("只有管理员可以读取本机日志。");
+        std::cout << record_statistics(args.size() == 2 ? std::filesystem::path(args[1]) :
+                                      records_->directory()) << "\n";
     } else if (cmd == "/progress") {
         progress_command(args);
     } else if (cmd == "/combat") {
@@ -627,12 +673,12 @@ bool Console::command(const std::vector<std::string>& args) {
 void Console::rules_command(const std::vector<std::string>& args) {
     require_size(args, 3, 3);
     if (args[1] == "load") {
-        game_.materials.load(actor_, {{std::filesystem::path(args[2]).filename().string(),
+        game_->materials.load(actor_, {{std::filesystem::path(args[2]).filename().string(),
                                        read_file(args[2])}});
         std::cout << "规则资料已加载；该资料可供全团检索。\n";
     } else if (args[1] == "search") {
-        game_.chat.require_access(actor_, ChatOperation::read, group_);
-        const auto found = game_.materials.search(actor_, args[2]);
+        game_->chat.require_access(actor_, ChatOperation::read, group_);
+        const auto found = game_->materials.search(actor_, args[2]);
         for (const auto& passage : found) {
             std::cout << passage.source << " / " << passage.chapter << " / 行 "
                       << passage.first_line << "–" << passage.last_line
@@ -640,7 +686,7 @@ void Console::rules_command(const std::vector<std::string>& args) {
         }
         if (found.empty()) {
             std::cout << "未找到规则原文；已加载来源："
-                      << game_.materials.sources(actor_).size() << "\n";
+                      << game_->materials.sources(actor_).size() << "\n";
         }
     } else {
         throw std::invalid_argument("未知规则操作，/help 查看用法。");
@@ -651,7 +697,7 @@ void Console::progress_command(const std::vector<std::string>& args) {
     require_size(args, 2, 6);
     if (args[1] == "show") {
         require_size(args, 2, 2);
-        std::cout << game_.progress.context(actor_, group_) << "\n";
+        std::cout << game_->progress.context(actor_, group_) << "\n";
     } else if (args[1] == "set") {
         require_size(args, 6, 6);
         const std::vector<std::string> kinds{"location", "clue", "npc", "event", "pending"};
@@ -663,21 +709,21 @@ void Console::progress_command(const std::vector<std::string>& args) {
         const auto visibility = args[4] == "public" ? ProgressVisibility::public_fact :
                                 args[4] == "group" ? ProgressVisibility::group :
                                                      ProgressVisibility::keeper;
-        game_.progress.update(actor_, {args[2], static_cast<ProgressKind>(found - kinds.begin()),
+        game_->progress.update(actor_, {args[2], static_cast<ProgressKind>(found - kinds.begin()),
                                        args[5], visibility,
                                        visibility == ProgressVisibility::group ? group_ : 0});
         std::cout << "进度已保存。\n";
     } else if (args[1] == "remove") {
         require_size(args, 3, 3);
-        game_.progress.remove(actor_, args[2]);
+        game_->progress.remove(actor_, args[2]);
         std::cout << "进度记录已删除。\n";
     } else if (args[1] == "save") {
         require_size(args, 3, 3);
-        write_file(args[2], game_.progress.save(actor_));
+        write_file(args[2], game_->progress.save(actor_));
         std::cout << "进度存档已保存：" << args[2] << "\n";
     } else if (args[1] == "load") {
         require_size(args, 3, 3);
-        game_.progress.restore(actor_, read_file(args[2]));
+        game_->progress.restore(actor_, read_file(args[2]));
         std::cout << "进度已恢复；仅恢复进度，相关群需已创建，角色卡需单独载入。\n";
     } else {
         throw std::invalid_argument("未知进度操作，/help 查看用法。");

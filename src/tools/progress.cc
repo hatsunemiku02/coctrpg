@@ -49,7 +49,8 @@ ProgressFact decode(const Json& json) {
 
 }  // namespace
 
-Progress::Progress(ProgressAuthorization& authorization) : authorization_(authorization) {}
+Progress::Progress(ProgressAuthorization& authorization, Records records)
+    : authorization_(authorization), records_(std::move(records)) {}
 
 void Progress::require_access(const std::string& actor, ProgressOperation operation,
                               ProgressVisibility visibility, GroupId group) const {
@@ -101,7 +102,10 @@ void Progress::update(const std::string& actor, ProgressFact fact) {
     const auto id = fact.id;
     next[id] = std::move(fact);
     validate(next);
+    const auto before = found == facts_.end() ? Json{} : encode(found->second);
     facts_.swap(next);
+    record(records_, "progress_changed",
+           {{"actor", actor}, {"id", id}, {"before", before}, {"after", encode(facts_.at(id))}});
 }
 
 void Progress::remove(const std::string& actor, const std::string& id) {
@@ -113,7 +117,10 @@ void Progress::remove(const std::string& actor, const std::string& id) {
     if (found == facts_.end()) {
         throw std::invalid_argument("进度记录不存在。");
     }
+    const auto before = encode(found->second);
     facts_.erase(found);
+    record(records_, "progress_changed",
+           {{"actor", actor}, {"id", id}, {"before", before}, {"after", nullptr}});
 }
 
 std::string Progress::context(const std::string& actor, GroupId group) const {
@@ -157,6 +164,7 @@ void Progress::restore(const std::string& actor, const std::string& json) {
     }
     validate(next);
     facts_.swap(next);
+    record(records_, "progress_restored", {{"actor", actor}, {"state", Json::parse(save(actor))}});
 }
 
 }  // namespace coctrpg

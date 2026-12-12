@@ -1,4 +1,5 @@
 #include "coctrpg/chat.h"
+#include "state.h"
 
 #include <algorithm>
 #include <limits>
@@ -17,7 +18,8 @@ void require_text(const std::string& text, const char* field) {
 
 }  // namespace
 
-Chat::Chat(ChatAuthorization& authorization) : authorization_(authorization) {}
+Chat::Chat(ChatAuthorization& authorization, Records records)
+    : authorization_(authorization), records_(std::move(records)) {}
 
 void Chat::add_participant(Participant participant) {
     require_text(participant.id, "参与者 ID");
@@ -29,6 +31,7 @@ void Chat::add_participant(Participant participant) {
     if (!participants_.emplace(id, std::move(participant)).second) {
         throw std::invalid_argument("参与者 ID 已存在：" + id);
     }
+    record(records_, "participant_added", {{"participant", participants_.at(id)}});
 }
 
 void Chat::require_active_participant(const std::string& id) const {
@@ -52,6 +55,7 @@ void Chat::deactivate_participant(const std::string& actor, const std::string& i
         }
     }
     participants_.at(id).active = false;
+    record(records_, "participant_removed", {{"actor", actor}, {"id", id}});
 }
 
 const Participant& Chat::participant(const std::string& id) const {
@@ -93,6 +97,7 @@ GroupId Chat::create_group(const std::string& actor, std::string name,
     groups_.emplace(id, ChatGroup{id, std::move(name), std::move(members)});
     messages_.emplace(id, std::vector<ChatMessage>{});
     authorization_.group_created(actor, groups_.at(id));
+    record(records_, "group_created", {{"actor", actor}, {"group", groups_.at(id)}});
     return id;
 }
 
@@ -136,6 +141,7 @@ void Chat::add_member(const std::string& actor, GroupId group_id,
     }
     groups_.at(group_id).members.push_back(participant_id);
     authorization_.member_added(group_id, participant_id);
+    record(records_, "member_added", {{"actor", actor}, {"group", group_id}, {"id", participant_id}});
 }
 
 void Chat::remove_member(const std::string& actor, GroupId group_id,
@@ -147,6 +153,7 @@ void Chat::remove_member(const std::string& actor, GroupId group_id,
     auto& members = groups_.at(group_id).members;
     members.erase(std::find(members.begin(), members.end(), participant_id));
     authorization_.member_removed(group_id, participant_id);
+    record(records_, "member_removed", {{"actor", actor}, {"group", group_id}, {"id", participant_id}});
 }
 
 ChatMessage Chat::send_message(const std::string& sender_id, GroupId group_id,
@@ -158,6 +165,11 @@ ChatMessage Chat::send_message(const std::string& sender_id, GroupId group_id,
     }
     ChatMessage message{next_message_id_++, group_id, sender_id, std::move(text)};
     messages_.at(group_id).push_back(message);
+    if (records_) {
+        message.stamp = records_->conversation(
+            {{"id", message.id}, {"group", group_id}, {"sender", sender_id}, {"text", message.text}});
+        messages_.at(group_id).back().stamp = message.stamp;
+    }
     return message;
 }
 
@@ -176,6 +188,7 @@ void Chat::clear_messages(const std::string& actor, GroupId group_id) {
     }
     ++version;
     messages_.at(group_id).clear();
+    record(records_, "history_cleared", {{"actor", actor}, {"group", group_id}, {"version", version}});
 }
 
 void Chat::require_access(const std::string& actor, ChatOperation operation,
@@ -190,6 +203,59 @@ void Chat::require_access(const std::string& actor, ChatOperation operation,
     if (!authorization_.allows(actor, operation, group_id)) {
         throw std::runtime_error("没有执行此操作的权限。");
     }
+}
+
+nlohmann::json Chat::save_state() const {
+    return {{"participants", participants_}, {"groups", groups_}, {"messages", messages_},
+            {"next_group_id", next_group_id_}, {"next_message_id", next_message_id_}};
+}
+
+void Chat::restore_state(const nlohmann::json& value) {
+    auto people = value.at("participants").get<decltype(participants_)>();
+    auto groups = value.at("groups").get<decltype(groups_)>();
+    auto messages = value.at("messages").get<decltype(messages_)>();
+    const auto next_group = state::integer(value.at("next_group_id"));
+    const auto next_message = state::integer(value.at("next_message_id"));
+    state::require(next_group > 0 && next_message > 0 && groups.size() == messages.size() &&
+                   groups.size() == value.at("groups").size() &&
+                   messages.size() == value.at("messages").size());
+    for (const auto& p : people) {
+        state::require(p.first == p.second.id && state::text(p.first) && state::text(p.second.name) &&
+                       p.second.type >= ParticipantType::human && p.second.type <= ParticipantType::robot);
+    }
+    std::set<std::uint64_t> ids;
+    std::set<std::pair<std::string, std::uint64_t>> stamps;
+    std::map<std::uint64_t, RecordStamp> chronological;
+    for (const auto& g : groups) {
+        state::require(g.first > 0 && g.first < next_group && g.first == g.second.id &&
+                       state::text(g.second.name) && messages.count(g.first));
+        std::set<std::string> members;
+        for (const auto& id : g.second.members) {
+            state::require(people.count(id) && people.at(id).active && members.insert(id).second);
+        }
+        std::uint64_t previous = 0;
+        for (const auto& m : messages.at(g.first)) {
+            state::require(m.id > previous && m.id < next_message && m.group_id == g.first &&
+                           people.count(m.sender_id) && state::text(m.text) && ids.insert(m.id).second);
+            if (!m.stamp.run_id.empty()) {
+                state::require(m.stamp.sequence > 0 && m.stamp.timestamp_us > 0 &&
+                    stamps.emplace(m.stamp.run_id, m.stamp.sequence).second);
+                chronological.emplace(m.id, m.stamp);
+            }
+            previous = m.id;
+        }
+    }
+    std::map<std::string, std::uint64_t> last_sequence;
+    for (const auto& item : chronological) {
+        auto& last = last_sequence[item.second.run_id];
+        state::require(item.second.sequence > last, "存档消息的记录顺序无效。");
+        last = item.second.sequence;
+    }
+    participants_ = std::move(people);
+    groups_ = std::move(groups);
+    messages_ = std::move(messages);
+    next_group_id_ = next_group;
+    next_message_id_ = next_message;
 }
 
 }  // namespace coctrpg

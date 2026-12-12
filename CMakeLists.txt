@@ -33,6 +33,7 @@ if(NOT nlohmann_json_FOUND)
 endif()
 
 add_library(coctrpg_runtime STATIC
+    src/record/record.cc
     src/ai/agent.cc
     src/ai/model_client.cc
     src/ai/response_scheduler.cc
@@ -64,7 +65,8 @@ target_include_directories(coctrpg_runtime
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_link_libraries(coctrpg_runtime
-    PRIVATE CURL::libcurl nlohmann_json::nlohmann_json Threads::Threads
+    PUBLIC nlohmann_json::nlohmann_json
+    PRIVATE CURL::libcurl Threads::Threads
 )
 target_compile_features(coctrpg_runtime PUBLIC cxx_std_17)
 

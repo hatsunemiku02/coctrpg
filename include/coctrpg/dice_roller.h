@@ -1,5 +1,7 @@
 #pragma once
 
+#include "coctrpg/record.h"
+
 #include <cstdint>
 #include <random>
 #include <string>
@@ -26,11 +28,12 @@ public:
 
 class DiceRoller {
 public:
-    explicit DiceRoller(DiceAuthorization& authorization);
+    explicit DiceRoller(DiceAuthorization& authorization, Records records = {});
     DiceResult roll(const std::string& actor, DiceRequest request);
 
 private:
     DiceAuthorization& authorization_;
+    Records records_;
     std::mt19937 random_;
 };
 

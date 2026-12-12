@@ -15,6 +15,8 @@ struct CombatState {
     std::uint64_t round = 1;
 };
 
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(CombatState, order, turn, round)
+
 class CombatAuthorization {
 public:
     virtual ~CombatAuthorization() = default;
@@ -23,7 +25,10 @@ public:
 
 class CombatTracker {
 public:
-    CombatTracker(CombatAuthorization& authorization, const CharacterManager& characters);
+    CombatTracker(CombatAuthorization& authorization, const CharacterManager& characters,
+                  Records records = {});
+    nlohmann::json save_state() const;
+    void restore_state(const std::string& actor, const nlohmann::json& state);
 
     CombatState start(const std::string& actor, std::vector<std::string> order);
     CombatState next(const std::string& actor);
@@ -35,6 +40,7 @@ private:
 
     CombatAuthorization& authorization_;
     const CharacterManager& characters_;
+    Records records_;
     std::optional<CombatState> combat_;
 };
 

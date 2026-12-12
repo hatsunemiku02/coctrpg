@@ -1,9 +1,18 @@
 #include "coctrpg/game/chat_permissions.h"
+#include "state.h"
 
 namespace coctrpg {
 
 ChatPermissions::ChatPermissions(const std::string& admin_id, const std::string& kp_id)
     : admin_id_(admin_id), kp_id_(kp_id) {}
+
+nlohmann::json ChatPermissions::save_state() const {
+    return {{"actions", actions_}, {"groups", groups_}};
+}
+void ChatPermissions::restore_state(const nlohmann::json& value) {
+    actions_ = value.at("actions").get<decltype(actions_)>();
+    groups_ = value.at("groups").get<decltype(groups_)>();
+}
 
 void ChatPermissions::set_actions(const std::string& actor, ChatActions actions) {
     actions_[actor] = actions;

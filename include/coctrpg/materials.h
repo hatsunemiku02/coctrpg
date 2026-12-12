@@ -1,5 +1,7 @@
 #pragma once
 
+#include "coctrpg/record.h"
+
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -49,7 +51,8 @@ public:
 class Materials {
 public:
     explicit Materials(MaterialAuthorization& authorization,
-                       std::unique_ptr<MaterialRetriever> retriever);
+                       std::unique_ptr<MaterialRetriever> retriever,
+                       Records records = {}, std::string kind = "rules");
     void load(const std::string& actor, std::vector<RuleSource> sources);
     std::vector<std::string> sources(const std::string& actor) const;
     std::vector<RuleExcerpt> search(const std::string& actor,
@@ -59,6 +62,8 @@ private:
     MaterialAuthorization& authorization_;
     std::vector<RuleExcerpt> passages_;
     std::unique_ptr<MaterialRetriever> retriever_;
+    Records records_;
+    std::string kind_;
 };
 
 }  // namespace coctrpg

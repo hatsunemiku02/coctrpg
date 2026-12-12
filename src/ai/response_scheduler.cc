@@ -2,6 +2,7 @@
 
 #include "coctrpg/game/participant_manager.h"
 #include "ai/model_client.h"
+#include "state.h"
 
 #include <algorithm>
 #include <map>
@@ -85,6 +86,7 @@ struct ResponseScheduler::Impl {
     }
 
     void cancel(const Key& key) {
+        record(chat.records(), "schedule_cancelled", {{"actor", key.first}, {"group", key.second}});
         try {
             participants.agent(key.first).cancel(key.second);
         } catch (const std::exception&) {
@@ -152,6 +154,10 @@ struct ResponseScheduler::Impl {
                     entry.failed = false;
                     entry.forced = true;
                 }
+                record(chat.records(), "message_accumulated",
+                       {{"actor", item.first.first}, {"group", item.first.second},
+                        {"message_id", message.id}, {"speakers", entry.speakers},
+                        {"mentioned", entry.forced}});
             }
         }
         return groups;
@@ -223,6 +229,7 @@ void ResponseScheduler::request(const std::string& actor,
     impl_->scan(Clock::now());
     auto& entry = impl_->entries.at({participant_id, group});
     if (entry.running || entry.forced) {
+        record(impl_->chat.records(), "request_merged", {{"actor", participant_id}, {"group", group}});
         // 合并重复请求；运行期间新消息已经由 scan 留作下一批。
         if (entry.running && entry.pending) {
             entry.forced = true;
@@ -242,6 +249,9 @@ void ResponseScheduler::request(const std::string& actor,
     if (entry.order == 0) {
         entry.order = impl_->next_order++;
     }
+    record(impl_->chat.records(), "response_requested", {{"actor", participant_id}, {"group", group},
+           {"requested_by", actor}, {"extra_prompt", entry.extra_prompt},
+           {"resuming", entry.unfinished}});
 }
 
 std::vector<ResponseEvent> ResponseScheduler::poll(Clock::time_point now) {
@@ -257,9 +267,13 @@ std::vector<ResponseEvent> ResponseScheduler::poll(Clock::time_point now) {
                 entry.extra_prompt.clear();
                 entry.wait = result->wait.value_or(WaitCondition{
                     {}, impl_->schedule.quiet_ms, impl_->schedule.max_wait_ms});
+                record(impl_->chat.records(), "schedule_waiting",
+                       {{"actor", key.first}, {"group", key.second}, {"wait", entry.wait}});
                 events.push_back({key.first, key.second, std::move(*result), {}});
             }
         } catch (const std::exception& error) {
+            record(impl_->chat.records(), "response_failed",
+                   {{"actor", key.first}, {"group", key.second}, {"error", error.what()}});
             entry.running = false;
             entry.failed = true;
             entry.forced = false;
@@ -292,6 +306,12 @@ std::vector<ResponseEvent> ResponseScheduler::poll(Clock::time_point now) {
             break;
         }
         auto& entry = impl_->entries.at(key);
+        record(impl_->chat.records(), "response_triggered",
+               {{"actor", key.first}, {"group", key.second}, {"speakers", entry.speakers},
+                {"wait", entry.wait}, {"resuming", entry.unfinished},
+                {"reason", entry.forced ? "forced" :
+                           now - entry.first >= std::chrono::milliseconds(entry.wait.max_wait_ms) ?
+                           "max_wait" : "quiet_and_participants"}});
         const auto history = impl_->chat.messages(key.first, key.second);
         if (!entry.unfinished) {
             entry.seen = history.empty() ? 0 : history.back().id;
@@ -320,6 +340,67 @@ bool ResponseScheduler::has_unfinished(const std::string& participant_id,
                                        GroupId group) const {
     const auto found = impl_->entries.find({participant_id, group});
     return found != impl_->entries.end() && found->second.unfinished;
+}
+
+nlohmann::json ResponseScheduler::save_state() const {
+    using Json = nlohmann::json;
+    Json entries = Json::array();
+    std::set<std::string> watched;
+    for (const auto& id : impl_->watched) {
+        try {
+            impl_->participants.agent(id);
+            if (impl_->chat.participant(id).active) watched.insert(id);
+        } catch (const std::exception&) {
+            // 已离开的 AI 不再有模型实例，不恢复其观察任务。
+        }
+    }
+    for (const auto& item : impl_->accessible()) {
+        const auto found = impl_->entries.find(item.first);
+        auto entry = found == impl_->entries.end() ? impl_->make_entry(item.second) : found->second;
+        state::require(!entry.running && !entry.unfinished && !entry.pending && !entry.forced,
+                       "AI 有未完成或排队的轮次，不能保存完整存档。");
+        const auto history = impl_->chat.messages(item.first.first, item.first.second);
+        if (found != impl_->entries.end() && entry.version == item.second.history_version) {
+            for (const auto& message : history) {
+                state::require(message.id <= entry.seen || !ordinary(message, impl_->chat),
+                               "有未处理的新消息，请先等待 AI 完成。");
+            }
+        }
+        entry.seen = history.empty() ? 0 : history.back().id;
+        entries.push_back({{"actor", item.first.first}, {"group", item.first.second},
+                           {"version", item.second.history_version}, {"seen", entry.seen},
+                           {"consumed", std::min(entry.consumed, entry.seen)}, {"wait", entry.wait}});
+    }
+    return {{"watched", watched}, {"entries", entries}};
+}
+void ResponseScheduler::restore_state(const nlohmann::json& value) {
+    impl_->entries.clear();
+    impl_->watched = value.at("watched").get<decltype(impl_->watched)>();
+    for (const auto& id : impl_->watched) impl_->participants.agent(id);
+    state::require(value.at("entries").is_array());
+    const auto accessible = impl_->accessible();
+    for (const auto& item : value.at("entries")) {
+        const Impl::Key key{item.at("actor").get<std::string>(), state::integer(item.at("group"))};
+        state::require(accessible.count(key));
+        auto entry = impl_->make_entry(accessible.at(key));
+        entry.version = state::integer(item.at("version"));
+        entry.seen = state::integer(item.at("seen"));
+        entry.consumed = state::integer(item.at("consumed"));
+        entry.wait = item.at("wait").get<WaitCondition>();
+        const auto history = impl_->chat.messages(key.first, key.second);
+        state::require(entry.version == accessible.at(key).history_version &&
+            entry.seen == (history.empty() ? 0 : history.back().id) &&
+            entry.consumed <= entry.seen && entry.wait.quiet_ms >= 0 &&
+            entry.wait.quiet_ms <= 60000 && entry.wait.max_wait_ms >= 1 &&
+            entry.wait.max_wait_ms <= 600000 && entry.wait.max_wait_ms >= entry.wait.quiet_ms);
+        std::set<std::string> ids;
+        for (const auto& id : entry.wait.participants) {
+            state::require(impl_->chat.participant(id).type == ParticipantType::human &&
+                           ids.insert(id).second);
+        }
+        state::require(impl_->entries.emplace(key, std::move(entry)).second);
+    }
+    state::require(impl_->entries.size() == accessible.size());
 }
 
 }  // namespace coctrpg

@@ -4,8 +4,8 @@
 
 namespace coctrpg {
 
-DiceRoller::DiceRoller(DiceAuthorization& authorization)
-    : authorization_(authorization), random_(std::random_device{}()) {}
+DiceRoller::DiceRoller(DiceAuthorization& authorization, Records records)
+    : authorization_(authorization), records_(std::move(records)), random_(std::random_device{}()) {}
 
 DiceResult DiceRoller::roll(const std::string& actor, DiceRequest request) {
     if (!authorization_.allows_roll(actor)) {
@@ -23,6 +23,9 @@ DiceResult DiceRoller::roll(const std::string& actor, DiceRequest request) {
         result.rolls.push_back(roll);
         result.total += roll;
     }
+    record(records_, "dice_rolled", {{"actor", actor}, {"count", request.count},
+           {"sides", request.sides}, {"modifier", request.modifier},
+           {"rolls", result.rolls}, {"total", result.total}});
     return result;
 }
 

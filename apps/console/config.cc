@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdlib>
+#include <cmath>
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -101,6 +102,19 @@ GameConfig load_config(const std::filesystem::path& path) {
                                  " 未设置，请先设置模型 API 密钥。");
     }
     config.model.api_key = key;
+    if (model.contains("pricing")) {
+        const auto& price = object_field(model, "pricing");
+        config.model.pricing["currency"] = string_field(price, "currency");
+        for (const auto* field : {"input_per_million", "output_per_million",
+                                  "cached_input_per_million"}) {
+            if (!price.contains(field)) continue;
+            if (!price[field].is_number() || !std::isfinite(price[field].get<double>()) ||
+                price[field] < 0) {
+                throw std::runtime_error(std::string("模型单价无效：") + field);
+            }
+            config.model.pricing[field] = price[field];
+        }
+    }
     if (document.contains("agent")) {
         const auto& limits = object_field(document, "agent");
         struct Limit {
