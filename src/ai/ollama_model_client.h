@@ -7,6 +7,9 @@ namespace coctrpg::ai {
 class OllamaModelClient final : public ModelClient {
 public:
     explicit OllamaModelClient(ModelConfig config, Records records);
+    CompactionReply compact(const std::vector<Message>& messages,
+                            const std::vector<ToolDefinition>& tools,
+                            nlohmann::json context) const override;
 
 private:
     std::string request_url() const override;

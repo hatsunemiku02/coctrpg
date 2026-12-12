@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <set>
 #include <utility>
 
 namespace coctrpg::ai {
@@ -86,6 +87,49 @@ std::string redact_key(std::string text, const std::string& key) {
 
 }  // namespace
 
+void to_json(Json& value, const Message& message) {
+    value = {{"role", message.role}, {"content", message.content},
+             {"tool_call_id", message.tool_call_id}, {"reasoning", message.reasoning},
+             {"tool_calls", Json::array()}};
+    for (const auto& call : message.tool_calls)
+        value["tool_calls"].push_back(
+            {{"id", call.id}, {"name", call.name}, {"arguments", call.arguments}});
+}
+
+void from_json(const Json& value, Message& message) {
+    message = {value.at("role").get<std::string>(), value.at("content").get<std::string>()};
+    message.tool_call_id = value.at("tool_call_id").get<std::string>();
+    message.reasoning = value.at("reasoning").get<std::string>();
+    if (!value.at("tool_calls").is_array())
+        throw std::invalid_argument("AI 历史的工具调用必须是数组。");
+    for (const auto& call : value.at("tool_calls"))
+        message.tool_calls.push_back({call.at("id").get<std::string>(),
+            call.at("name").get<std::string>(), call.at("arguments").get<std::string>()});
+}
+
+void validate_messages(const std::vector<Message>& messages) {
+    std::set<std::string> pending;
+    for (const auto& message : messages) {
+        if (message.role == "tool") {
+            if (!message.tool_calls.empty() || pending.erase(message.tool_call_id) != 1)
+                throw std::invalid_argument("AI 历史有未配对的工具结果。");
+        } else {
+            if (!pending.empty() || !message.tool_call_id.empty() ||
+                (message.role != "assistant" && message.role != "user" &&
+                 message.role != "system") ||
+                (!message.tool_calls.empty() && message.role != "assistant"))
+                throw std::invalid_argument("AI 历史有不完整的工具协议或无效身份。");
+            for (const auto& call : message.tool_calls) {
+                if (call.id.empty() || call.name.empty() ||
+                    !pending.insert(call.id).second)
+                    throw std::invalid_argument("AI 历史的工具调用无效。");
+            }
+        }
+    }
+    if (!pending.empty())
+        throw std::invalid_argument("AI 历史有尚未完成的工具调用。");
+}
+
 ModelClient::ModelClient(ModelConfig config, Records records)
     : config_(std::move(config)), records_(std::move(records)) {
     if (records_) records_->protect(config_.api_key);
@@ -118,6 +162,23 @@ ModelClient::ModelClient(ModelConfig config, Records records)
 ModelReply ModelClient::complete(const std::vector<Message>& messages,
                                 const std::vector<ToolDefinition>& tools,
                                 int max_output_tokens, Json context) const {
+    ModelReply reply;
+    perform(make_request(messages, tools, max_output_tokens), request_url(), std::move(context),
+            [&](const Json& response, std::chrono::milliseconds elapsed) {
+                reply = parse_response(response);
+                reply.elapsed = elapsed;
+            });
+    return reply;
+}
+
+CompactionReply ModelClient::compact(const std::vector<Message>&,
+                                    const std::vector<ToolDefinition>&, Json) const {
+    throw std::runtime_error("当前模型后端尚未接入上下文压缩，原上下文保留。");
+}
+
+void ModelClient::perform(
+    const Json& document, const std::string& url, Json context,
+    const std::function<void(const Json&, std::chrono::milliseconds)>& consume) const {
     Recorder::Scope scope(std::move(context));
     static const auto runtime = std::make_shared<CurlRuntime>();
     const auto request_runtime = runtime;  // 后台 HTTP 在退出时仍持有全局初始化状态。
@@ -126,9 +187,7 @@ ModelReply ModelClient::complete(const std::vector<Message>& messages,
         throw std::runtime_error("无法创建 HTTP 请求。");
     }
 
-    const auto document = make_request(messages, tools, max_output_tokens);
     const auto request = document.dump();
-    const auto url = request_url();
 
     CurlHeaders headers(nullptr, curl_slist_free_all);
     std::vector<std::string> request_headers{"Content-Type: application/json"};
@@ -188,11 +247,9 @@ ModelReply ModelClient::complete(const std::vector<Message>& messages,
         throw std::runtime_error("模型服务返回错误" +
                                  (detail.empty() ? std::string("。") : "：" + detail));
     }
-    auto reply = parse_response(parsed);
-    reply.elapsed = elapsed;
+    consume(parsed, elapsed);
     details["status"] = "ok";
     record(records_, "http_completed", std::move(details));
-    return reply;
     } catch (const std::exception& error) {
         details["status"] = "error";
         details["error"] = error.what();

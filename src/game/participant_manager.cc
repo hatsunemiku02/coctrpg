@@ -59,29 +59,36 @@ nlohmann::json ParticipantManager::save_state() const {
     nlohmann::json entries = nlohmann::json::object();
     for (const auto& p : participants_) {
         entries[p.first] = {{"role", p.second.role},
-                           {"agent", p.second.agent ? p.second.agent->save_state() : nlohmann::json{}}};
+                           {"agent", p.second.agent ? p.second.agent->save_state(chat_) : nlohmann::json{}}};
     }
     return entries;
 }
 void ParticipantManager::restore_state(const nlohmann::json& value) {
     state::require(value.is_object());
     std::map<std::string, Entry> next;
+    std::vector<const ai::Agent*> configured;
+    for (const auto& item : participants_)
+        if (item.second.agent) configured.push_back(item.second.agent.get());
     for (auto it = value.begin(); it != value.end(); ++it) {
         const auto& person = chat_.participant(it.key());
         const auto role = it.value().at("role").get<GameRole>();
         state::require(person.active && person.type != ParticipantType::robot &&
                        role >= GameRole::kp && role <= GameRole::npc);
-        std::unique_ptr<ai::Agent> ai;
+        std::unique_ptr<ai::Agent> agent;
         if (person.type == ParticipantType::ai) {
             const auto found = participants_.find(it.key());
-            state::require(found != participants_.end() && found->second.agent,
-                           "存档 AI 缺少当前模型配置，请先配置同 ID 的 AI。");
-            ai = std::move(found->second.agent);
-            ai->restore_state(it.value().at("agent"), chat_);
+            // AI 身份允许尚未绑定模型，与 add 的行为一致。
+            if (!it.value().at("agent").is_null()) {
+                agent = found != participants_.end() && found->second.agent
+                         ? std::move(found->second.agent)
+                         : ai::Agent::from_state(it.key(), it.value().at("agent"),
+                                                tools_, chat_.records(), configured);
+                agent->restore_state(it.value().at("agent"), chat_);
+            }
         } else {
             state::require(it.value().at("agent").is_null());
         }
-        next.emplace(it.key(), Entry{role, std::move(ai)});
+        next.emplace(it.key(), Entry{role, std::move(agent)});
     }
     for (const auto& person : chat_.participants()) {
         state::require(person.type == ParticipantType::robot || next.count(person.id));

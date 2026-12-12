@@ -15,6 +15,8 @@ public:
     void sent(const std::vector<Message>& messages,
               const std::vector<ToolDefinition>& tools);
     void received(std::optional<std::uint64_t> prompt_tokens);
+    nlohmann::json save_state() const;
+    void restore_state(const nlohmann::json& value);
 
 private:
     std::multiset<std::string> known_;

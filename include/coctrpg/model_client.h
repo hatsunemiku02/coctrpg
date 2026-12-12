@@ -3,6 +3,7 @@
 #include "coctrpg/model.h"
 
 #include <memory>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,16 @@ struct Message {
     std::string reasoning{};
 };
 
+void to_json(nlohmann::json& value, const Message& message);
+void from_json(const nlohmann::json& value, Message& message);
+// 完成的历史必须保留成对工具协议；不接受悬空调用或结果。
+void validate_messages(const std::vector<Message>& messages);
+
+struct CompactionReply {
+    std::vector<Message> messages;
+    ModelReply usage;
+};
+
 // 上层只使用此接口；具体服务的请求格式与回复解析由子类实现。
 class ModelClient {
 public:
@@ -28,6 +39,10 @@ public:
                         const std::vector<ToolDefinition>& tools = {},
                         int max_output_tokens = 0,
                         nlohmann::json context = nlohmann::json::object()) const;
+    virtual CompactionReply compact(
+        const std::vector<Message>& messages,
+        const std::vector<ToolDefinition>& tools = {},
+        nlohmann::json context = nlohmann::json::object()) const;
     nlohmann::json identity() const;
 
 protected:
@@ -37,6 +52,10 @@ protected:
                                       const std::vector<ToolDefinition>& tools,
                                       int max_output_tokens) const = 0;
     virtual ModelReply parse_response(const nlohmann::json& response) const = 0;
+    void perform(const nlohmann::json& document, const std::string& url,
+                 nlohmann::json context,
+                 const std::function<void(const nlohmann::json&,
+                                          std::chrono::milliseconds)>& consume) const;
     ModelConfig config_;
 
 private:

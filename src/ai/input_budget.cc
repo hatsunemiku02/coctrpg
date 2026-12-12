@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <utility>
+#include "state.h"
 
 namespace coctrpg::ai {
 namespace {
@@ -87,6 +88,19 @@ void InputBudget::sent(const std::vector<Message>& messages,
 void InputBudget::received(std::optional<std::uint64_t> prompt_tokens) {
     known_ = std::move(pending_);
     prompt_tokens_ = prompt_tokens;
+}
+
+Json InputBudget::save_state() const {
+    return {{"known", known_}, {"prompt_tokens", prompt_tokens_ ? Json(*prompt_tokens_) : Json{}}};
+}
+
+void InputBudget::restore_state(const Json& value) {
+    state::require(value.at("known").is_array());
+    known_ = value.at("known").get<std::multiset<std::string>>();
+    pending_.clear();
+    prompt_tokens_.reset();
+    if (!value.at("prompt_tokens").is_null())
+        prompt_tokens_ = state::integer(value.at("prompt_tokens"));
 }
 
 }  // namespace coctrpg::ai
