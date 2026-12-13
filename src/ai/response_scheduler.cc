@@ -150,7 +150,8 @@ struct ResponseScheduler::Impl {
                 entry.pending = true;
                 entry.last = now;
                 entry.speakers.insert(message.sender_id);
-                if (mentions(message.text, item.first.first)) {
+                if (mentions(message.text, item.first.first) &&
+                    !participants.agent(item.first.first).request_limit_reached(item.first.second)) {
                     entry.failed = false;
                     entry.forced = true;
                 }
@@ -217,8 +218,11 @@ void ResponseScheduler::watch(const std::string& participant_id) {
 
 void ResponseScheduler::request(const std::string& actor,
                                 const std::string& participant_id, GroupId group,
-                                const std::string& extra_prompt) {
+                                const std::string& extra_prompt,
+                                std::optional<RequestLimitAction> limit_action) {
     impl_->chat.require_access(actor, ChatOperation::read, group);
+    if (limit_action)
+        impl_->chat.require_access(actor, ChatOperation::manage_responses, group);
     const auto target = impl_->chat.group(participant_id, group);
     impl_->chat.require_access(participant_id, ChatOperation::write, group);
     if (std::find(target.members.begin(), target.members.end(), participant_id) ==
@@ -228,6 +232,14 @@ void ResponseScheduler::request(const std::string& actor,
     watch(participant_id);
     impl_->scan(Clock::now());
     auto& entry = impl_->entries.at({participant_id, group});
+    auto& agent = impl_->participants.agent(participant_id);
+    if (limit_action) {
+        if (entry.running || entry.forced)
+            throw std::runtime_error("AI 正在回应，请等待请求次数耗尽后再选择处理方式。");
+        agent.resolve_request_limit(group, *limit_action);
+    } else if (agent.request_limit_reached(group)) {
+        throw std::runtime_error("AI 正在等待管理员决定；请用 /continue 继续，或 /finish 直接输出结果。");
+    }
     if (entry.running || entry.forced) {
         record(impl_->chat.records(), "request_merged", {{"actor", participant_id}, {"group", group}});
         // 合并重复请求；运行期间新消息已经由 scan 留作下一批。
@@ -272,13 +284,15 @@ std::vector<ResponseEvent> ResponseScheduler::poll(Clock::time_point now) {
                 events.push_back({key.first, key.second, std::move(*result), {}});
             }
         } catch (const std::exception& error) {
-            record(impl_->chat.records(), "response_failed",
-                   {{"actor", key.first}, {"group", key.second}, {"error", error.what()}});
+            const auto limit = impl_->participants.agent(key.first).request_limit_reached(key.second);
+            record(impl_->chat.records(), limit ? "response_paused" : "response_failed",
+                   {{"actor", key.first}, {"group", key.second}, {"error", error.what()},
+                    {"request_limit_reached", limit}});
             entry.running = false;
             entry.failed = true;
             entry.forced = false;
             entry.order = 0;
-            events.push_back({key.first, key.second, {}, error.what()});
+            events.push_back({key.first, key.second, {}, error.what(), limit});
         }
     };
     const auto active = [&] {

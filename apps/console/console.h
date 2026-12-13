@@ -2,10 +2,13 @@
 
 #include "coctrpg/game.h"
 
+#include <chrono>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace coctrpg::console {
@@ -36,6 +39,12 @@ private:
     void progress_command(const std::vector<std::string>& args);
     bool command(const std::vector<std::string>& args);
     void set_debug(bool enabled);
+    void observe_activity(const nlohmann::json& entry);
+
+    struct Activity {
+        std::string text;
+        std::chrono::steady_clock::time_point since;
+    };
 
     Records records_;
     std::unique_ptr<Game> game_;
@@ -44,6 +53,7 @@ private:
     std::string actor_;
     GroupId group_;
     std::set<std::uint64_t> shown_approvals_;
+    std::map<std::pair<std::string, GroupId>, Activity> activities_;
     bool debug_ = false;
 };
 

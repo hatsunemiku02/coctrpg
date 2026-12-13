@@ -32,7 +32,7 @@ ModelReply OllamaModelClient::parse_response(const nlohmann::json& response) con
 CompactionReply OllamaModelClient::compact(
     const std::vector<Message>& messages, const std::string& fixed_context,
     const std::vector<ToolDefinition>& tools,
-    nlohmann::json context) const {
+    int max_output_tokens, nlohmann::json context) const {
     using Json = nlohmann::json;
     validate_messages(messages);
     Json input = Json::array();
@@ -75,6 +75,7 @@ CompactionReply OllamaModelClient::compact(
         }
     }
     Json document{{"model", config_.name}, {"input", std::move(input)}};
+    if (max_output_tokens > 0) document["max_output_tokens"] = max_output_tokens;
     for (const auto& tool : tools)
         document["tools"].push_back({{"type", "function"}, {"name", tool.name},
             {"description", tool.description}, {"parameters", Json::parse(tool.parameters)}});

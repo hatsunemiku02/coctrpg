@@ -38,6 +38,8 @@ struct AgentConfig {
     int recent_messages = 16;
 };
 
+enum class RequestLimitAction { continue_response, finish_response };
+
 // 下一次回应的等待条件；参与者 ID 属于当前群，不是角色卡 ID。
 struct WaitCondition {
     std::vector<std::string> participants;

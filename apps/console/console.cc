@@ -39,6 +39,28 @@ std::vector<std::string> arguments(const std::string& input) {
     return result;
 }
 
+std::string tool_activity(const std::vector<std::string>& tools, bool reading) {
+    const auto has = [&](const std::string& name) {
+        return std::find(tools.begin(), tools.end(), name) != tools.end();
+    };
+    const auto rules = has("search_rules");
+    const auto scenario = has("search_scenario") || has("read_scenario");
+    if (rules && scenario)
+        return reading ? "正在阅读规则书和剧本并整理回复" : "正在查阅规则书和剧本";
+    if (rules)
+        return reading ? "正在阅读规则书并整理回复" : "正在查阅规则书";
+    if (scenario)
+        return reading ? "正在阅读剧本并思考剧情" : "正在查阅剧本";
+    if (has("check") || has("roll_dice"))
+        return reading ? "正在整理检定结果并思考剧情" : "正在掷骰和执行检定";
+    if (has("list_characters") || has("read_character") || has("create_character") ||
+        has("change_character_value") || has("set_character_items") || has("set_character_tags"))
+        return reading ? "正在核对角色信息并整理回复" : "正在读取或更新角色卡";
+    if (has("list_progress") || has("update_progress") || has("remove_progress"))
+        return "正在整理剧情进度";
+    return reading ? "正在思考并整理剧情回复" : "正在执行跑团工具";
+}
+
 void require_size(const std::vector<std::string>& args, std::size_t min,
                   std::size_t max) {
     if (args.size() < min || args.size() > max) {
@@ -288,6 +310,8 @@ void Console::print_help() {
         << "/history                        读取当前群历史\n"
         << "/start                          管理员请 AI KP 导入角色并开始主持\n"
         << "/reply [AI的ID] [case名称]      请求 AI 回应，指定 case 仅管理员可用\n"
+        << "/continue [AI的ID]              次数耗尽后计数归零，继续原轮次（管理员）\n"
+        << "/finish [AI的ID]                次数耗尽后直接输出已有结果，禁用工具（管理员）\n"
         << "/wait                           等待已积累和排队的 AI 回复完成\n"
         << "/debug [on|off]                 查看/切换本机调试输出（管理员）\n"
         << "/approvals                      查看剧本扩大读取申请（管理员）\n"
@@ -320,6 +344,7 @@ void Console::print_help() {
         << "case 只用于本轮，失败重试沿用原提示，成功后普通聊天不再加载。\n"
         << "普通文字由调度器积累；AI 决定等谁发言，收齐并安静后再回应。\n"
         << "@AI的ID 或 /reply 强制触发；请求排队，等待模型时仍可输入。\n"
+        << "请求次数耗尽后暂停，等待管理员 /continue 或 /finish；聊天和已执行结果保留。\n"
         << "/wait 可用于脚本同步观察；/quit 立即退出并丢弃未完成回复。\n"
         << "/roll 和 /card 作为聊天消息发送，机器人以发起者权限执行并回复。\n"
         << "主群默认有工具机器人 tools；其他群可用 /invite tools 邀请。\n"
@@ -335,6 +360,7 @@ Console::Console(bool local, const std::filesystem::path& config_path, bool debu
       config_path_(std::filesystem::absolute(config_path)),
       actor_(game_->admin_id()),
       group_(game_->main_group_id()) {
+    records_->capture_events(true);
     std::cout << "CoC TRPG · " << (local ? "本地真人模式" : "AI KP 模式") << "\n"
               << "当前真人 " << actor_ << "，管理员 " << game_->admin_id()
               << "，当前群 " << group_ << "；/help 查看命令。\n"
@@ -348,7 +374,6 @@ Console::Console(bool local, const std::filesystem::path& config_path, bool debu
 
 void Console::set_debug(bool enabled) {
     debug_ = enabled;
-    records_->capture_events(enabled);
     std::cout << "调试模式" << (enabled ? "已开启：模型正文、思考、function call 和结果完整输出到本机控制台。\n"
                                       : "已关闭。\n");
 }
@@ -523,11 +548,16 @@ void Console::load(const std::filesystem::path& directory) {
     if (game_->responses.has_work()) throw std::runtime_error("请先 /wait 完成已有 AI 回复。");
     if (!game_->retrieval_approvals.pending(actor_).empty())
         throw std::runtime_error("请先批准或拒绝已有检索申请，再加载存档。");
-    const auto state = nlohmann::json::parse(read_file((directory / "game.json").string()));
+    auto state = nlohmann::json::parse(read_file((directory / "game.json").string()));
     std::unique_ptr<Game> candidate;
     {
         Recorder::Scope scope({{"operation", "load_candidate"}, {"directory", directory.string()}});
-        candidate = std::make_unique<Game>(game_config(local_, config_path_, records_));
+        auto config = game_config(local_, config_path_, records_);
+        // KP 的主持规则采用当前配置，避免续局恢复旧提示词而丢失修正。
+        auto& saved_agent = state.at("participants").at(config.kp.id).at("agent");
+        if (config.kp_agent && saved_agent.is_object() && saved_agent.contains("config"))
+            saved_agent.at("config")["system_prompt"] = config.kp_agent->system_prompt;
+        candidate = std::make_unique<Game>(std::move(config));
         candidate->restore_state(state);
     }
     const auto actor = candidate->admin_id();
@@ -538,12 +568,57 @@ void Console::load(const std::filesystem::path& directory) {
     actor_ = actor;
     group_ = group;
     shown_approvals_.clear();
+    activities_.clear();
     {
         Recorder::Scope scope({{"operation", "replaced_game_teardown"}});
         candidate.reset();
     }
     std::cout << "完整存档已恢复，当前真人 " << actor_ << "，当前群 " << group_
               << "；/history 查看原始历史。\n";
+}
+
+void Console::observe_activity(const nlohmann::json& entry) {
+    const auto type = entry.at("type").get<std::string>();
+    if (type == "game_loaded") {
+        activities_.clear();
+        return;
+    }
+    const auto& context = entry.at("context");
+    const auto& data = entry.at("data");
+    const auto id = data.value("actor", context.value("actor", std::string{}));
+    const auto group = data.value("group", context.value("group", GroupId{0}));
+    if (id.empty() || group == 0) return;
+    const auto key = std::make_pair(id, group);
+    if (type == "turn_finished" || type == "response_failed" ||
+        type == "agent_cancelled" || type == "schedule_cancelled") {
+        activities_.erase(key);
+        return;
+    }
+    std::string text;
+    if (type == "response_activity") {
+        const auto phase = data.at("phase").get<std::string>();
+        const auto tools = data.value("tools", std::vector<std::string>{});
+        if (phase == "compaction") text = "正在压缩上下文";
+        else if (phase == "waiting_for_tool")
+            text = std::find(tools.begin(), tools.end(), "read_scenario") != tools.end()
+                ? "等待管理员审批剧本检索" : "等待管理员审批工具请求";
+        else if (phase == "final_response") text = "正在整理本轮结果";
+        else if (phase == "response") text = tool_activity(tools, true);
+    } else if (type == "tool_requested" && activities_.count(key)) {
+        text = tool_activity({data.at("name").get<std::string>()}, false);
+    } else if (type == "response_paused") {
+        text = "等待管理员选择继续或输出结果";
+    } else if (type == "response_requested" || type == "response_triggered") {
+        text = "正在排队等待模型";
+    } else if (type == "message_accumulated" && !activities_.count(key) &&
+               !game_->responses.has_unfinished(id, group)) {
+        // 运行期间的新发言只排下一轮，不能覆盖当前动作。
+        text = "正在等待发言收齐";
+    }
+    if (text.empty()) return;
+    const auto found = activities_.find(key);
+    if (found == activities_.end() || found->second.text != text)
+        activities_[key] = {std::move(text), std::chrono::steady_clock::now()};
 }
 
 std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
@@ -558,16 +633,15 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
     std::ostringstream debug;
     if (debug_ && actor_ != game_->admin_id()) {
         debug_ = false;
-        records_->capture_events(false);
         output << "已离开管理员身份，调试模式已关闭。\n";
     }
-    if (debug_) {
-        for (const auto& entry : records_->take_events()) {
-            const auto& context = entry.at("context");
-            if (context.contains("group") &&
-                !before.count(context.at("group").get<GroupId>())) continue;
-            print_debug(debug, entry);
-        }
+    for (const auto& entry : records_->take_events()) {
+        observe_activity(entry);
+        if (!debug_) continue;
+        const auto& context = entry.at("context");
+        if (context.contains("group") &&
+            !before.count(context.at("group").get<GroupId>())) continue;
+        print_debug(debug, entry);
     }
     if (actor_ == game_->admin_id()) {
         for (const auto& request : game_->retrieval_approvals.pending(actor_)) {
@@ -589,6 +663,20 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
     for (const auto& event : events) {
         // 切换身份后仍须检查读取权限，避免异步显示绕过群权限。
         if (!before.count(event.group)) {
+            continue;
+        }
+        if (event.request_limit_reached) {
+            errors << "AI 已暂停（群 " << event.group << "，" << event.participant_id
+                   << "）：本轮请求次数已耗尽，聊天与已执行结果保留。\n";
+            if (actor_ == game_->admin_id()) {
+                if (group_ != event.group)
+                    errors << "先用 /use " << event.group << " 切换到暂停的群。\n";
+                errors << "请管理员选择：/continue " << event.participant_id
+                       << " 将请求计数归零并继续；/finish " << event.participant_id
+                       << " 让 AI 直接输出已有结果，不再调用工具。\n";
+            } else {
+                errors << "等待管理员选择继续或直接输出结果。\n";
+            }
             continue;
         }
         if (!event.error.empty()) {
@@ -615,8 +703,27 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
         const auto ticks = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count() / 200;
         const char* frames[] = {".  ", ".. ", "..."};
-        terminal->status(game_->responses.has_work()
-            ? std::string("[等待 AI KP 回复 ") + frames[ticks % 3] + "] " : std::string{});
+        auto activity = activities_.end();
+        for (auto it = activities_.begin(); it != activities_.end(); ++it) {
+            if (!before.count(it->first.second)) continue;
+            if (activity == activities_.end() || it->first.second == group_) activity = it;
+            if (it->first.second == group_) break;
+        }
+        std::string status;
+        std::string label;
+        if (activity != activities_.end()) {
+            const auto& key = activity->first;
+            const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now() - activity->second.since).count();
+            const auto group = key.second == group_ ? std::string{} :
+                "群 " + std::to_string(key.second) + " · ";
+            const auto text = group + game_->chat.participant(key.first).name + "：" +
+                activity->second.text;
+            label = "[" + text + "]";
+            status = "[" + text + " · 已等待 " + std::to_string(seconds) + " 秒 " +
+                frames[ticks % 3] + "] ";
+        }
+        terminal->status(status, label);
         terminal->print(debug.str());
         terminal->print(output.str());
         terminal->print(errors.str(), true);
@@ -822,6 +929,16 @@ bool Console::command(const std::vector<std::string>& args) {
             extra_prompt = load_case_prompt(config_path_, args[2]);
         }
         reply(args.size() >= 2 ? args[1] : game_->kp_id(), extra_prompt);
+    } else if (cmd == "/continue" || cmd == "/finish") {
+        require_size(args, 1, 2);
+        if (actor_ != game_->admin_id())
+            throw std::runtime_error("只有真人管理员可以决定次数耗尽后的处理方式。");
+        const auto id = args.size() == 2 ? args[1] : game_->kp_id();
+        game_->responses.request(actor_, id, group_, {},
+            cmd == "/continue" ? RequestLimitAction::continue_response
+                               : RequestLimitAction::finish_response);
+        std::cout << (cmd == "/continue" ? "请求计数已归零，继续原轮次。\n"
+                                        : "正在依据已有结果直接输出本轮回复。\n");
     } else if (cmd == "/reset") {
         require_size(args, 1, 1);
         game_->chat.clear_messages(actor_, group_);

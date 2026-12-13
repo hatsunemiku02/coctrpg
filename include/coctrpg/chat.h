@@ -40,7 +40,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ChatGroup, id, name, members, history_version
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ChatMessage, id, group_id, sender_id, text, stamp)
 
 enum class ChatOperation {
-    create_group, read, write, manage_members, clear_history, manage_participants
+    create_group, read, write, manage_members, clear_history, manage_participants,
+    manage_responses
 };
 
 // 通用授权接口，不包含游戏身份或模型逻辑。

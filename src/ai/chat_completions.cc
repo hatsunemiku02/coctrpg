@@ -64,6 +64,8 @@ Json request(const ModelConfig& config, const std::vector<Message>& messages,
                                {"parameters", Json::parse(tool.parameters)}}}});
         }
         document["tool_choice"] = "auto";
+    } else {
+        document["tool_choice"] = "none";
     }
     if (!config.reasoning_effort.empty()) {
         document["reasoning_effort"] = config.reasoning_effort;

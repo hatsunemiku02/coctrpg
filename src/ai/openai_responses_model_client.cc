@@ -90,6 +90,8 @@ Json OpenAIResponsesModelClient::make_request(
                 {"description", tool.description}, {"parameters", Json::parse(tool.parameters)},
                 {"strict", false}});
         document["tool_choice"] = "auto";
+    } else {
+        document["tool_choice"] = "none";
     }
     return document;
 }
@@ -146,9 +148,17 @@ ModelReply OpenAIResponsesModelClient::parse_response(const Json& response) cons
 CompactionReply OpenAIResponsesModelClient::compact(
     const std::vector<Message>& messages, const std::string& fixed_context,
     const std::vector<ToolDefinition>&,
-    Json context) const {
+    int max_output_tokens, Json context) const {
     Json document{{"model", config_.name}, {"input", input_items(messages)}};
-    if (!fixed_context.empty()) document["instructions"] = fixed_context;
+    auto instructions = fixed_context;
+    // 原生 compact 接口没有 max_output_tokens 参数，只接受压缩目标指令。
+    if (max_output_tokens > 0) {
+        if (!instructions.empty()) instructions += "\n\n";
+        instructions += "请精简压缩后的历史，目标不超过 " +
+            std::to_string(max_output_tokens) +
+            " tokens；合并已有摘要，不重复保留资料或固定背景，只保留继续任务必需的信息。";
+    }
+    if (!instructions.empty()) document["instructions"] = std::move(instructions);
     CompactionReply result;
     perform(document, config_.base_url + "/responses/compact", std::move(context),
             [&](const Json& response, std::chrono::milliseconds elapsed) {

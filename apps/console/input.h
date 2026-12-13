@@ -18,7 +18,8 @@ public:
 
     InputStatus read(std::string& line, int timeout_ms, const std::string& prompt);
     void print(const std::string& text, bool error = false);
-    void status(const std::string& text);
+    // label 用于重定向输出，只在动作变化时打印，不输出动画或逐秒刷新。
+    void status(const std::string& text, const std::string& label = {});
 
 private:
     void clear();
@@ -26,6 +27,7 @@ private:
     std::string prompt_;
     std::string rendered_prompt_;
     std::string status_;
+    std::string status_label_;
     bool status_visible_ = false;
     int start_row_ = -1;
     int start_column_ = 0;

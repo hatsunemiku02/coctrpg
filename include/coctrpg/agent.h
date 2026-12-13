@@ -25,6 +25,9 @@ public:
     // 清空历史、移出群或撤销任务时丢弃旧轮次及摘要，不发布过时结果。
     void cancel(GroupId group) const;
     bool waiting_for_tool(GroupId group) const;
+    bool request_limit_reached(GroupId group) const;
+    // 保留当前轮次、提示与执行结果；继续时仅将请求计数归零，收束时禁用工具。
+    void resolve_request_limit(GroupId group, RequestLimitAction action) const;
     nlohmann::json save_state(const Chat& chat) const;
     void restore_state(const nlohmann::json& state, const Chat& chat);
     static std::unique_ptr<Agent> from_state(

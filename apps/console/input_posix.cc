@@ -184,10 +184,12 @@ void Input::print(const std::string& text, bool error) {
     }
 }
 
-void Input::status(const std::string& text) {
+void Input::status(const std::string& text, const std::string& label) {
     if (text == status_) return;
     if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) {
-        if (status_.empty() && !text.empty()) print(text + '\n');
+        const auto& description = label.empty() ? text : label;
+        if (description != status_label_ && !description.empty()) print(description + '\n');
+        status_label_ = description;
         status_ = text;
         return;
     }

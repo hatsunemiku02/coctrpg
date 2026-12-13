@@ -20,6 +20,7 @@ struct ResponseEvent {
     GroupId group = 0;
     ModelReply reply;
     std::string error;
+    bool request_limit_reached = false;
 };
 
 // 只决定 AI 何时回应与任务顺序，不理解 KP/PL 或跑团规则。
@@ -33,7 +34,8 @@ public:
 
     void watch(const std::string& participant_id);
     void request(const std::string& actor, const std::string& participant_id,
-                 GroupId group, const std::string& extra_prompt = {});
+                 GroupId group, const std::string& extra_prompt = {},
+                 std::optional<RequestLimitAction> limit_action = std::nullopt);
     std::vector<ResponseEvent> poll(Clock::time_point now = Clock::now());
     bool has_work() const;
     bool has_unfinished(const std::string& participant_id, GroupId group) const;
