@@ -1,4 +1,5 @@
 #include "coctrpg/material_retrievers.h"
+#include "materials/query_terms.h"
 
 #include <algorithm>
 #include <sstream>
@@ -28,14 +29,7 @@ public:
     }
 
     std::vector<RetrievalHit> search(const std::string& query, int limit) const override {
-        std::istringstream words(lowercase(query));
-        std::vector<std::string> terms;
-        std::string word;
-        while (words >> word) {
-            if (std::find(terms.begin(), terms.end(), word) == terms.end()) {
-                terms.push_back(word);
-            }
-        }
+        const auto terms = materials::query_terms(query);
         std::vector<std::pair<int, RetrievalHit>> matches;
         for (std::size_t i = 0; i < passages_.size(); ++i) {
             const auto& passage = passages_[i];

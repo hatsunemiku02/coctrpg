@@ -1,4 +1,5 @@
 #include "coctrpg/scenario_library.h"
+#include "materials/query_terms.h"
 
 #include <algorithm>
 #include <fstream>
@@ -356,11 +357,16 @@ Json ScenarioLibrary::search(const std::string& actor, const std::string& query,
     record(records_, "retrieval_requested", {{"actor", actor}, {"kind", "scenario"},
                                            {"query", query}, {"limit", limit}});
     std::vector<std::pair<int, std::size_t>> title_hits;
-    const auto term = normalized(query);
-    if (!term.empty()) for (std::size_t i = 0; i < sections_.size(); ++i) {
+    const auto terms = materials::query_terms(query);
+    for (std::size_t i = 0; i < sections_.size(); ++i) {
         const auto title = normalized(sections_[i].title);
-        if (title.find(term) != std::string::npos)
-            title_hits.push_back({title == term ? 2 : 1, i});
+        int score = 0;
+        for (const auto& word : terms) {
+            const auto term = normalized(word);
+            if (!term.empty() && title.find(term) != std::string::npos)
+                score += title == term ? 2 : 1;
+        }
+        if (score) title_hits.push_back({score, i});
     }
     std::stable_sort(title_hits.begin(), title_hits.end(),
         [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -377,12 +383,14 @@ Json ScenarioLibrary::search(const std::string& actor, const std::string& query,
     if (hits.size() < static_cast<std::size_t>(limit)) {
         for (std::size_t i = 0; i < sections_.size(); ++i) {
             if (std::find(hits.begin(), hits.end(), i) != hits.end()) continue;
-            for (const auto& p : sections_[i].parts)
-                if (p.excerpt.text.find(query) != std::string::npos) {
+            for (const auto& term : terms) {
+                const auto offset = section_text(sections_[i]).find(term);
+                if (offset != std::string::npos) {
                     hits.push_back(i);
-                    offsets[i] = section_text(sections_[i]).find(query);
+                    offsets[i] = offset;
                     break;
                 }
+            }
         }
     }
     Json result{{"sources", sources(actor)}, {"sections", Json::array()}, {"excerpts", Json::array()}};

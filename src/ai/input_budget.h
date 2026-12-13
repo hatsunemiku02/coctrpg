@@ -7,7 +7,7 @@
 
 namespace coctrpg::ai {
 
-// 每群独立使用。已发送内容复用服务返回的真实用量，新增内容仍按字节保守预留。
+// 每群独立使用。实际用量校准已发送和新增内容；新增内容额外预留 20%。
 class InputBudget {
 public:
     std::size_t estimate(const std::vector<Message>& messages,

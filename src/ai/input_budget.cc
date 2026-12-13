@@ -65,7 +65,7 @@ std::size_t InputBudget::estimate(const std::vector<Message>& messages,
     std::size_t full = kRequestOverhead;
     for (const auto& entry : current)
         full = add(full, add(entry.size(), kEntryOverhead));
-    if (!prompt_tokens_) return full;
+    if (!prompt_tokens_ || *prompt_tokens_ == 0) return full;
 
     auto remaining = known_;
     std::size_t known_cost = 0, retained_cost = 0, new_cost = 0;
@@ -80,14 +80,17 @@ std::size_t InputBudget::estimate(const std::vector<Message>& messages,
             new_cost = add(new_cost, add(entry.size(), kEntryOverhead));
         }
     }
-    // 用上次实际用量按保留内容的比例估算；删除内容不能继续占用整份预算。
-    // 新内容仍按字节上界预留，下一次真实响应会重新校准。
+    // 同一会话用实际 token/字节比例校准新增内容，额外预留 20%。
+    // 否则中文原文及工具 JSON 每个 UTF-8 字节都占一个 token，容易误触发压缩。
     const auto retained_tokens = known_cost == 0 ? 0.0L :
         std::ceil(static_cast<long double>(*prompt_tokens_) * retained_cost / known_cost);
+    const auto new_tokens = known_cost == 0 ? static_cast<long double>(new_cost) :
+        std::ceil(static_cast<long double>(*prompt_tokens_) * new_cost / known_cost * 1.2L);
     const auto maximum = std::numeric_limits<std::size_t>::max();
     auto measured = add(kRequestOverhead, retained_tokens >= static_cast<long double>(maximum)
                                              ? maximum : static_cast<std::size_t>(retained_tokens));
-    measured = add(measured, new_cost);
+    measured = add(measured, new_tokens >= static_cast<long double>(maximum)
+                                   ? maximum : static_cast<std::size_t>(new_tokens));
     return std::min(full, measured);
 }
 

@@ -195,6 +195,8 @@ struct Agent::Turn {
     std::future<ModelReply> pending;
     std::future<CompactionReply> compacting;
     std::size_t compact_count = 0;
+    // 下一次必须纳入更多原始历史，避免反复压缩同一份摘要和保留资料。
+    std::size_t compact_min_count = 0;
     ModelReply result;
 
     void account(const ModelReply& reply) {
@@ -320,21 +322,31 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             session.history.begin(), session.history.begin() + history_count);
         original.insert(original.end(), turn.protocol.begin(),
                         turn.protocol.begin() + protocol_count);
-        if (reply.messages.empty() || input_cost(reply.messages) >= input_cost(original))
+        if (reply.messages.empty())
             throw std::runtime_error("模型未能缩小上下文，原上下文保留。");
-        reply.messages.insert(reply.messages.end(),
-            session.history.begin() + history_count, session.history.end());
-        auto combined = reply.messages;
-        combined.insert(combined.end(), turn.protocol.begin() + protocol_count,
-                        turn.protocol.end());
-        validate_messages(combined);
-        session.history.swap(reply.messages);
-        turn.protocol.erase(turn.protocol.begin(), turn.protocol.begin() + protocol_count);
-        // 保留最近一次实际用量；预算估算会按剩余内容比例扣除被替换的部分。
-        record(records_, "context_compacted", {{"messages", session.history},
-               {"replaced_messages", turn.compact_count},
-               {"replaced_turn_messages", protocol_count}, {"cursor", session.cursor}});
-        turn.compact_count = 0;
+        if (input_cost(reply.messages) >= input_cost(original)) {
+            turn.compact_min_count = turn.compact_count + 1;
+            record(records_, "context_compaction_retry",
+                   {{"replaced_messages", turn.compact_count},
+                    {"reason", "压缩结果未缩小，将扩大完整历史范围"}});
+            turn.compact_count = 0;
+        } else {
+            const auto replacement_count = reply.messages.size();
+            reply.messages.insert(reply.messages.end(),
+                session.history.begin() + history_count, session.history.end());
+            auto combined = reply.messages;
+            combined.insert(combined.end(), turn.protocol.begin() + protocol_count,
+                            turn.protocol.end());
+            validate_messages(combined);
+            session.history.swap(reply.messages);
+            turn.protocol.erase(turn.protocol.begin(), turn.protocol.begin() + protocol_count);
+            // 保留最近一次实际用量；预算估算会按剩余内容比例扣除被替换的部分。
+            record(records_, "context_compacted", {{"messages", session.history},
+                   {"replaced_messages", turn.compact_count},
+                   {"replaced_turn_messages", protocol_count}, {"cursor", session.cursor}});
+            turn.compact_count = 0;
+            turn.compact_min_count = replacement_count + 1;
+        }
     }
 
     if (turn.pending.valid()) {
@@ -513,6 +525,13 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         for (const auto end : boundaries) {
             if (end <= desired) target = end;
         }
+        if (turn.compact_min_count) {
+            const auto next = std::lower_bound(boundaries.begin(), boundaries.end(),
+                                               turn.compact_min_count);
+            if (next == boundaries.end())
+                throw std::runtime_error("模型未能缩小完整上下文，原上下文保留。");
+            target = std::max(target, *next);
+        }
         for (const auto end : boundaries) {
             if (end >= target && tail_cost(end) <= budget) {
                 target = end;
@@ -525,23 +544,27 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         // 额外预留这些开销；过长历史分批提交，禁止在服务端溢出后删旧资料。
         std::vector<Message> background;
         if (!fixed_context.empty()) background.push_back({"system", fixed_context});
-        std::size_t cost = 2048 + input_cost(background, definitions) +
-                           background.size() * 192;
+        auto prefix = background;
+        const auto compact_cost = [&] {
+            return 2048 + session.budget.estimate(prefix, definitions) + prefix.size() * 192;
+        };
         const auto compact_budget = static_cast<std::size_t>(
             config_.context_window_tokens - config_.summary_tokens);
-        if (cost > compact_budget)
+        if (compact_cost() > compact_budget)
             throw std::runtime_error("固定资料超过压缩预算，原上下文保留，请调整资料或预算。");
         std::size_t end = 0;
         for (std::size_t i = 0; i < target; ++i) {
-            cost += input_cost(history[i]) + 192;
-            if (cost > compact_budget) break;
+            prefix.push_back(history[i]);
+            if (compact_cost() > compact_budget) break;
             if (std::binary_search(boundaries.begin(), boundaries.end(), i + 1)) end = i + 1;
         }
         if (end == 0)
             throw std::runtime_error("单条历史或完整工具组超过压缩预算，原上下文保留。");
+        if (end < turn.compact_min_count)
+            throw std::runtime_error("无法扩大压缩范围以缩小上下文，原上下文保留。");
         if (turn.requests >= config_.max_requests)
             throw std::runtime_error("本轮模型请求达到上限，原上下文保留。");
-        std::vector<Message> prefix(history.begin(), history.begin() + end);
+        prefix.assign(history.begin(), history.begin() + end);
         turn.compact_count = end;
         turn.compacting = compact(client_, std::move(prefix), fixed_context,
             std::move(definitions),

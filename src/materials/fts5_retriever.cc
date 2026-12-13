@@ -1,4 +1,5 @@
 #include "coctrpg/material_retrievers.h"
+#include "materials/query_terms.h"
 
 #include <sqlite3.h>
 
@@ -123,6 +124,8 @@ public:
     }
 
     std::vector<RetrievalHit> search(const std::string& query, int limit) const override {
+        if (tokenization_ == Fts5Tokenization::trigram)
+            return search_trigram(query, limit);
         QueryTokens tokens;
         const auto status = functions_.xTokenize(
             tokenizer_.get(), &tokens, FTS5_TOKENIZE_QUERY,
@@ -133,24 +136,6 @@ public:
         check(status);
         if (tokens.terms.empty()) {
             return {};
-        }
-        if (tokenization_ == Fts5Tokenization::trigram) {
-            // 完整查询词作为短语匹配，避免只共享三个字就算命中。
-            // trigram 要求每个查询词至少三个 Unicode 字符。
-            tokens.terms.clear();
-            std::istringstream input(query);
-            std::string term;
-            while (input >> term) {
-                const auto count = std::count_if(term.begin(), term.end(), [](unsigned char c) {
-                    return (c & 0xc0) != 0x80;
-                });
-                if (count >= 3) {
-                    tokens.terms.push_back(std::move(term));
-                }
-            }
-            if (tokens.terms.empty()) {
-                return {};
-            }
         }
         // MATCH 语法仅由已转义的词构成；SQL 与查询参数分别传递。
         auto statement = prepare(
@@ -190,6 +175,81 @@ public:
     }
 
 private:
+    std::vector<RetrievalHit> search_trigram(const std::string& query, int limit) const {
+        const auto terms = materials::query_terms(query);
+        std::vector<std::string> indexed, short_terms;
+        for (const auto& term : terms) {
+            const auto count = std::count_if(term.begin(), term.end(), [](unsigned char c) {
+                return (c & 0xc0) != 0x80;
+            });
+            (count >= 3 ? indexed : short_terms).push_back(term);
+        }
+        if (terms.empty() || limit <= 0) return {};
+        // 长词仍走 trigram 索引；双字词用参数化子串查询补齐，再统一排序。
+        std::string sql;
+        int parameter = 1;
+        if (!indexed.empty()) {
+            sql = "SELECT rowid, lower(text), lower(chapter) FROM rules WHERE rules MATCH ?1";
+            ++parameter;
+        }
+        if (!short_terms.empty()) {
+            if (!sql.empty()) sql += " UNION ";
+            sql += "SELECT rowid, lower(text), lower(chapter) FROM rules WHERE ";
+            for (std::size_t i = 0; i < short_terms.size(); ++i) {
+                if (i) sql += " OR ";
+                const auto p = "?" + std::to_string(parameter++);
+                sql += "instr(lower(text), " + p + ") > 0 OR instr(lower(chapter), " + p + ") > 0";
+            }
+        }
+        auto statement = prepare(sql.c_str());
+        parameter = 1;
+        if (!indexed.empty()) bind_text(statement.get(), parameter++, expression(indexed));
+        for (const auto& term : short_terms) bind_text(statement.get(), parameter++, term);
+        std::vector<std::pair<int, RetrievalHit>> hits;
+        while (step(statement.get()) == SQLITE_ROW) {
+            const auto row = sqlite3_column_int64(statement.get(), 0);
+            if (row <= 0) throw std::runtime_error("SQLite FTS5 返回了无效的段落 ID。");
+            const std::string text(reinterpret_cast<const char*>(
+                sqlite3_column_text(statement.get(), 1)));
+            const std::string chapter(reinterpret_cast<const char*>(
+                sqlite3_column_text(statement.get(), 2)));
+            int score = 0;
+            std::optional<std::size_t> offset;
+            for (const auto& term : terms) {
+                const auto start = text.find(term);
+                if (start != std::string::npos) {
+                    ++score;
+                    offset = std::min(offset.value_or(start), start);
+                }
+                if (chapter.find(term) != std::string::npos) score += 3;
+            }
+            if (score == 0) {
+                // trigram 支持完整 Unicode 大小写折叠，SQLite lower 只处理 ASCII。
+                // 保留索引已确认的命中，使用同一分词器定位原文。
+                score = 1;
+                QueryTokens tokens;
+                check(functions_.xTokenize(tokenizer_.get(), &tokens, FTS5_TOKENIZE_QUERY,
+                                          query.data(), text_size(query), collect_token));
+                if (tokens.error) std::rethrow_exception(tokens.error);
+                MatchPosition match{tokens.terms, std::nullopt};
+                check(functions_.xTokenize(tokenizer_.get(), &match, FTS5_TOKENIZE_DOCUMENT,
+                                          text.data(), text_size(text), locate_token));
+                offset = match.offset;
+            }
+            hits.push_back({score, {static_cast<std::size_t>(row - 1), offset}});
+        }
+        std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first :
+                                       a.second.passage_index < b.second.passage_index;
+        });
+        std::vector<RetrievalHit> result;
+        for (const auto& hit : hits) {
+            if (result.size() >= static_cast<std::size_t>(limit)) break;
+            result.push_back(hit.second);
+        }
+        return result;
+    }
+
     void check(int status) const {
         if (status != SQLITE_OK) {
             throw std::runtime_error(
