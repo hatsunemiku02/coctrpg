@@ -310,8 +310,8 @@ void Console::print_help() {
         << "/history                        读取当前群历史\n"
         << "/start                          管理员请 AI KP 导入角色并开始主持\n"
         << "/reply [AI的ID] [case名称]      请求 AI 回应，指定 case 仅管理员可用\n"
-        << "/continue [AI的ID]              次数耗尽后计数归零，继续原轮次（管理员）\n"
-        << "/finish [AI的ID]                次数耗尽后直接输出已有结果，禁用工具（管理员）\n"
+        << "/continue [AI的ID]              解除请求或压缩暂停，继续原轮次（管理员）\n"
+        << "/finish [AI的ID]                暂停后直接输出已有结果，禁用工具（管理员）\n"
         << "/wait                           等待已积累和排队的 AI 回复完成\n"
         << "/debug [on|off]                 查看/切换本机调试输出（管理员）\n"
         << "/approvals                      查看剧本扩大读取申请（管理员）\n"
@@ -575,6 +575,17 @@ void Console::load(const std::filesystem::path& directory) {
     }
     std::cout << "完整存档已恢复，当前真人 " << actor_ << "，当前群 " << group_
               << "；/history 查看原始历史。\n";
+    const auto restored = game_->save_state(actor_);
+    for (const auto& item : restored.at("participants").items()) {
+        if (!item.value().contains("agent")) continue;
+        const auto& agent = item.value().at("agent");
+        if (!agent.is_object() || !agent.contains("config")) continue;
+        const auto& config = agent.at("config");
+        std::cout << "AI " << item.key() << " 生效预算：上下文 "
+                  << config.at("context_window_tokens") << "，输出 "
+                  << config.at("max_output_tokens") << "，摘要 "
+                  << config.at("summary_tokens") << " token。\n";
+    }
 }
 
 void Console::observe_activity(const nlohmann::json& entry) {
@@ -583,10 +594,24 @@ void Console::observe_activity(const nlohmann::json& entry) {
         activities_.clear();
         return;
     }
+    if (type != "response_activity" && type != "tool_requested" &&
+        type != "response_paused" && type != "response_requested" &&
+        type != "response_triggered" && type != "message_accumulated" &&
+        type != "turn_finished" && type != "response_failed" &&
+        type != "agent_cancelled" && type != "schedule_cancelled") return;
     const auto& context = entry.at("context");
     const auto& data = entry.at("data");
-    const auto id = data.value("actor", context.value("actor", std::string{}));
-    const auto group = data.value("group", context.value("group", GroupId{0}));
+    std::string id;
+    GroupId group = 0;
+    // 普通日志里的 group 可能是完整群对象；动作关联信息只接受群号。
+    // 数据字段优先于外层作用域，避免把管理员指令误当成 AI 动作。
+    for (const auto* fields : {&context, &data}) {
+        if (fields->contains("actor") && fields->at("actor").is_string())
+            id = fields->at("actor").get<std::string>();
+        if (fields->contains("group") && fields->at("group").is_number_integer() &&
+            fields->at("group") > 0)
+            group = fields->at("group").get<GroupId>();
+    }
     if (id.empty() || group == 0) return;
     const auto key = std::make_pair(id, group);
     if (type == "turn_finished" || type == "response_failed" ||
@@ -598,7 +623,16 @@ void Console::observe_activity(const nlohmann::json& entry) {
     if (type == "response_activity") {
         const auto phase = data.at("phase").get<std::string>();
         const auto tools = data.value("tools", std::vector<std::string>{});
-        if (phase == "compaction") text = "正在压缩上下文";
+        if (phase == "compaction") {
+            text = "正在生成历史摘要";
+            if (data.contains("replaced_messages"))
+                text += "（" + std::to_string(data.at("replaced_messages").get<std::size_t>()) + " 条旧历史）";
+            if (data.contains("summary_inference"))
+                text += "，第 " + std::to_string(data.at("summary_inference").get<int>()) + " 次";
+        }
+        else if (phase == "compaction_reading") text = "正在读取待压缩历史";
+        else if (phase == "compaction_validation") text = "正在校验历史摘要";
+        else if (phase == "waiting_admin") text = "压缩暂停，等待管理员";
         else if (phase == "waiting_for_tool")
             text = std::find(tools.begin(), tools.end(), "read_scenario") != tools.end()
                 ? "等待管理员审批剧本检索" : "等待管理员审批工具请求";
@@ -667,13 +701,14 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
         }
         if (event.request_limit_reached) {
             errors << "AI 已暂停（群 " << event.group << "，" << event.participant_id
-                   << "）：本轮请求次数已耗尽，聊天与已执行结果保留。\n";
+                   << "）：达到请求或上下文压缩限制，聊天与已执行结果保留。\n";
+            if (!event.error.empty()) errors << event.error << "\n";
             if (actor_ == game_->admin_id()) {
                 if (group_ != event.group)
                     errors << "先用 /use " << event.group << " 切换到暂停的群。\n";
                 errors << "请管理员选择：/continue " << event.participant_id
-                       << " 将请求计数归零并继续；/finish " << event.participant_id
-                       << " 让 AI 直接输出已有结果，不再调用工具。\n";
+                       << " 重置请求与压缩计数并继续；/finish " << event.participant_id
+                       << " 在输入预算内直接输出已有结果，不再调用工具。\n";
             } else {
                 errors << "等待管理员选择继续或直接输出结果。\n";
             }

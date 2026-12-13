@@ -104,15 +104,16 @@ std::future<ModelReply> send(std::shared_ptr<ModelClient> client,
 
 std::future<CompactionReply> compact(
     std::shared_ptr<ModelClient> client, std::vector<Message> messages,
-    std::string fixed_context,
+    std::string fixed_context, std::string instructions,
     std::vector<ToolDefinition> tools, int output, Json context) {
     auto ticket = std::make_shared<RequestTicket>();
     std::packaged_task<CompactionReply()> task(
         [ticket = std::move(ticket), client = std::move(client),
          messages = std::move(messages), fixed_context = std::move(fixed_context),
+         instructions = std::move(instructions),
          tools = std::move(tools), output,
          context = std::move(context)] {
-            return client->compact(messages, fixed_context, tools, output, context);
+            return client->compact(messages, fixed_context, instructions, tools, output, context);
         });
     auto result = task.get_future();
     std::thread(std::move(task)).detach();
@@ -127,6 +128,7 @@ Json configuration(const AgentConfig& config) {
                       {"thinking_budget", model.thinking_budget ? Json(*model.thinking_budget)
                                                                 : Json{}}}},
             {"system_prompt", config.system_prompt}, {"context", config.context},
+            {"compaction_prompt", config.compaction_prompt},
             {"max_requests", config.max_requests}, {"max_tool_calls", config.max_tool_calls},
             {"context_window_tokens", config.context_window_tokens},
             {"max_output_tokens", config.max_output_tokens},
@@ -148,6 +150,7 @@ AgentConfig configuration(const Json& value) {
     config.model.pricing = model.at("pricing");
     config.system_prompt = value.at("system_prompt").get<std::string>();
     config.context = value.at("context").get<std::string>();
+    config.compaction_prompt = value.value("compaction_prompt", std::string{});
     config.max_requests = value.at("max_requests").get<int>();
     config.max_tool_calls = value.at("max_tool_calls").get<int>();
     config.context_window_tokens = value.at("context_window_tokens").get<int>();
@@ -155,6 +158,17 @@ AgentConfig configuration(const Json& value) {
     config.summary_tokens = value.at("summary_tokens").get<int>();
     config.recent_messages = value.at("recent_messages").get<int>();
     return config;
+}
+
+void runtime_config(AgentConfig& saved, const AgentConfig& current) {
+    saved.model = current.model;
+    saved.context_window_tokens = current.context_window_tokens;
+    saved.max_output_tokens = current.max_output_tokens;
+    saved.summary_tokens = current.summary_tokens;
+    saved.recent_messages = current.recent_messages;
+    saved.max_requests = current.max_requests;
+    saved.max_tool_calls = current.max_tool_calls;
+    saved.compaction_prompt = current.compaction_prompt;
 }
 
 void validate_config(const std::string& participant_id, const AgentConfig& config) {
@@ -197,8 +211,10 @@ struct Agent::Turn {
     std::future<ModelReply> pending;
     std::future<CompactionReply> compacting;
     std::size_t compact_count = 0;
-    bool compact_partial = false;
-    // 下一次必须纳入更多原始历史，避免反复压缩同一份摘要和保留资料。
+    int compact_attempts = 0;
+    bool compact_done = false;
+    std::string compact_error;
+    // 仅失败时补一次，并优先扩大旧完整历史范围。
     std::size_t compact_min_count = 0;
     ModelReply result;
 
@@ -291,6 +307,12 @@ void Agent::resolve_request_limit(GroupId group, RequestLimitAction action) cons
         throw std::invalid_argument("请求次数上限处理方式无效。");
     const auto previous_requests = turn.requests;
     if (action == RequestLimitAction::continue_response) turn.requests = 0;
+    if (action == RequestLimitAction::continue_response) {
+        turn.compact_attempts = 0;
+        turn.compact_done = false;
+        turn.compact_min_count = 0;
+        turn.compact_error.clear();
+    }
     turn.final_response = action == RequestLimitAction::finish_response;
     turn.request_limit_reached = false;
     record(records_, "request_limit_resolved",
@@ -502,60 +524,90 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
     messages.insert(messages.end(), turn.protocol.begin(), turn.protocol.end());
     const auto budget = static_cast<std::size_t>(
         config_.context_window_tokens - turn.output_tokens);
+    const auto trigger = budget * 4 / 5;
+    const auto target_input = budget / 2;
     auto estimated_input = session.budget.estimate(messages, definitions);
+    auto pause_compaction = [&](const std::string& reason) {
+        turn.request_limit_reached = true;
+        record(records_, "context_compaction_paused",
+               {{"reason", reason}, {"summary_inferences", turn.compact_attempts},
+                {"estimated_input_tokens", estimated_input}, {"input_tokens_limit", budget}});
+        record(records_, "response_activity", {{"phase", "waiting_admin"}});
+        throw std::runtime_error(reason + "；原历史和已执行结果保留，等待管理员 /continue 或 /finish。");
+    };
     if (turn.compacting.valid()) {
-        auto reply = turn.compacting.get();
-        turn.account(reply.usage);
-        const auto history_count = std::min(turn.compact_count, session.history.size());
-        const auto protocol_count = turn.compact_count - history_count;
-        if (reply.messages.empty())
-            throw std::runtime_error("模型未能缩小上下文，原上下文保留。");
-        const auto replacement_count = reply.messages.size();
-        reply.messages.insert(reply.messages.end(),
-            session.history.begin() + history_count, session.history.end());
-        auto combined = reply.messages;
-        combined.insert(combined.end(), turn.protocol.begin() + protocol_count,
-                        turn.protocol.end());
-        validate_messages(combined);
-        auto proposed = base;
-        proposed.insert(proposed.end(), combined.begin(), combined.end());
-        const auto compacted_input = session.budget.estimate(proposed, definitions);
-        // 完整压缩须回到输入预算内；输入太长而分批时，允许先提交有效的缩减。
-        if (compacted_input >= estimated_input ||
-            (!turn.compact_partial && compacted_input > budget)) {
-            turn.compact_min_count = turn.compact_count + 1;
-            record(records_, "context_compaction_retry",
-                   {{"replaced_messages", turn.compact_count},
-                    {"replaced_turn_messages", protocol_count},
-                    {"estimated_input_tokens_before", estimated_input},
+        record(records_, "response_activity", {{"phase", "compaction_validation"}});
+        try {
+            auto reply = turn.compacting.get();
+            turn.account(reply.usage);
+            const auto history_count = std::min(turn.compact_count, session.history.size());
+            const auto protocol_count = turn.compact_count - history_count;
+            if (reply.messages.empty())
+                throw std::runtime_error("模型返回空摘要");
+            std::size_t summary_bytes = 0;
+            for (const auto& message : reply.messages) summary_bytes += message.content.size();
+            reply.messages.insert(reply.messages.end(),
+                session.history.begin() + history_count, session.history.end());
+            auto combined = reply.messages;
+            combined.insert(combined.end(), turn.protocol.begin() + protocol_count,
+                            turn.protocol.end());
+            validate_messages(combined);
+            auto proposed = base;
+            proposed.insert(proposed.end(), combined.begin(), combined.end());
+            const auto compacted_input = session.budget.estimate(proposed, definitions);
+            record(records_, "context_compaction_validated",
+                   {{"estimated_input_tokens_before", estimated_input},
                     {"estimated_input_tokens_after", compacted_input},
-                    {"input_tokens_limit", budget},
-                    {"reason", compacted_input >= estimated_input
-                        ? "压缩后完整请求的占用未减小，将扩大完整历史范围"
-                        : "完整压缩后请求仍超过预算，将扩大完整历史范围"}});
-        } else {
+                    {"target_input_tokens", target_input}, {"input_tokens_limit", budget},
+                    {"summary_bytes", summary_bytes},
+                    {"summary_output_tokens", reply.usage.completion_tokens
+                        ? Json(*reply.usage.completion_tokens) : Json{}},
+                    {"elapsed_ms", reply.usage.elapsed.count()},
+                    {"summary_inferences", turn.compact_attempts}});
+            const auto minimum_reduction = std::min<std::size_t>(2048, estimated_input / 10);
+            if (compacted_input >= estimated_input ||
+                estimated_input - compacted_input < minimum_reduction)
+                throw std::runtime_error("摘要未使完整请求明显缩小");
+            if (compacted_input > budget)
+                throw std::runtime_error("压缩后完整请求仍超过输入硬上限");
             session.history.swap(reply.messages);
             turn.protocol.erase(turn.protocol.begin(), turn.protocol.begin() + protocol_count);
             messages.swap(proposed);
-            // 使用同一份实际用量校准完整请求，不能只比较摘要的字节数。
             record(records_, "context_compacted", {{"messages", session.history},
                    {"replaced_messages", turn.compact_count},
                    {"replaced_turn_messages", protocol_count}, {"cursor", session.cursor},
                    {"estimated_input_tokens_before", estimated_input},
                    {"estimated_input_tokens_after", compacted_input},
-                   {"input_tokens_limit", budget}, {"within_budget", compacted_input <= budget}});
+                   {"target_input_tokens", target_input}, {"input_tokens_limit", budget},
+                   {"within_budget", true}, {"target_reached", compacted_input <= target_input},
+                   {"target_note", compacted_input <= target_input ? "" :
+                       "近期完整组或单批摘要范围限制，已明显缩小；本轮不再自动压缩"},
+                   {"summary_inferences", turn.compact_attempts}});
             estimated_input = compacted_input;
-            turn.compact_min_count = compacted_input > budget ? replacement_count + 1 : 0;
+            turn.compact_done = true;
+            turn.compact_error.clear();
+        } catch (const std::exception& error) {
+            turn.compact_error = error.what();
+            turn.compact_min_count = turn.compact_count + 1;
+            record(records_, "context_compaction_retry",
+                   {{"replaced_messages", turn.compact_count},
+                    {"summary_inferences", turn.compact_attempts}, {"reason", turn.compact_error},
+                    {"will_retry", turn.compact_attempts < 2}});
+            if (turn.compact_attempts >= 2)
+                pause_compaction("两次摘要推理均未通过校验：" + turn.compact_error);
         }
         turn.compact_count = 0;
-        turn.compact_partial = false;
     }
     if (turn.request_limit_reached ||
         (!turn.final_response && turn.requests >= config_.max_requests)) {
         turn.request_limit_reached = true;
         throw std::runtime_error("本轮模型请求次数已耗尽，已执行结果保留，等待管理员选择继续或直接输出结果。");
     }
-    if (estimated_input > budget) {
+    if (estimated_input > budget && (turn.compact_done || turn.final_response))
+        pause_compaction(turn.final_response ? "当前无法构造合法的收束请求" :
+            "本轮压缩后新增资料再次超过输入硬上限");
+    if (!turn.final_response && !turn.compact_done &&
+        (estimated_input >= trigger || !turn.compact_error.empty())) {
         const auto fixed_tokens = session.budget.estimate(base, definitions);
         if (fixed_tokens > budget) {
             record(records_, "context_budget_exceeded",
@@ -567,12 +619,13 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         // 摘要是新增内容，按预算估算相同的 20% 余量，并预留协议包装开销。
         constexpr std::size_t summary_overhead = 256;
         if (budget - fixed_tokens <= summary_overhead + 1)
-            throw std::runtime_error("固定资料未给历史摘要留下上下文空间，原上下文保留。");
+            pause_compaction("固定资料未给历史摘要留下上下文空间");
         const auto summary_tokens = std::min(config_.summary_tokens,
             static_cast<int>((budget - fixed_tokens - summary_overhead) * 5 / 6));
         const auto summary_reserve = static_cast<std::size_t>(summary_tokens) +
             (static_cast<std::size_t>(summary_tokens) + 4) / 5 + summary_overhead;
-        const auto tail_budget = budget - summary_reserve;
+        const auto tail_budget = target_input > summary_reserve
+            ? target_input - summary_reserve : 0;
         // 只在完整工具组之间切分，优先保留最近消息；超限时缩到最后一组。
         auto history = session.history;
         history.insert(history.end(), turn.protocol.begin(), turn.protocol.end());
@@ -594,58 +647,81 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         for (const auto end : boundaries) {
             if (end <= desired) target = end;
         }
-        if (turn.compact_min_count) {
+        // 最后一个完整组始终保留原文，避免移除当前正在裁定的资料。
+        const auto maximum = boundaries.size() < 2 ? 0 : boundaries[boundaries.size() - 2];
+        target = std::min(target, maximum);
+        if (turn.compact_min_count && maximum) {
             const auto next = std::lower_bound(boundaries.begin(), boundaries.end(),
                                                turn.compact_min_count);
-            if (next == boundaries.end())
-                throw std::runtime_error("模型未能缩小完整上下文，原上下文保留。");
-            target = std::max(target, *next);
+            target = std::max(target, next == boundaries.end() ? maximum : std::min(*next, maximum));
         }
         for (const auto end : boundaries) {
+            if (end > maximum) break;
+            if (end >= target) target = end;
             if (end >= target && tail_cost(end) <= tail_budget) {
                 target = end;
                 break;
             }
         }
-        if (target == 0 || tail_cost(target) > tail_budget)
-            throw std::runtime_error("完整工具组无法放入上下文预算，原上下文保留。");
-        // Ollama 会把每条消息包装成带引用的资料，并附上摘要提示和工具定义。
-        // 额外预留这些开销；过长历史分批提交，禁止在服务端溢出后删旧资料。
-        std::vector<Message> background;
-        if (!fixed_context.empty()) background.push_back({"system", fixed_context});
-        auto prefix = background;
-        const auto compact_cost = [&] {
-            return 2048 + session.budget.estimate(prefix, definitions) + prefix.size() * 192;
-        };
-        const auto compact_budget = static_cast<std::size_t>(
-            config_.context_window_tokens - summary_tokens);
-        if (compact_cost() > compact_budget)
-            throw std::runtime_error("固定资料超过压缩预算，原上下文保留，请调整资料或预算。");
-        std::size_t end = 0;
-        for (std::size_t i = 0; i < target; ++i) {
-            prefix.push_back(history[i]);
-            if (compact_cost() > compact_budget) break;
-            if (std::binary_search(boundaries.begin(), boundaries.end(), i + 1)) end = i + 1;
+        if (target == 0) {
+            if (estimated_input > budget || !turn.compact_error.empty())
+                pause_compaction("没有可压缩的旧完整历史组");
+        } else {
+            if (tail_cost(target) + summary_reserve > budget)
+                pause_compaction("必须保留的近期完整组无法放入输入预算");
+            // Ollama 会把每条消息包装成带引用的资料，并附上摘要提示和工具定义。
+            // 额外预留这些开销；过长历史分批提交，禁止在服务端溢出后删旧资料。
+            std::vector<Message> prefix;
+            if (!fixed_context.empty()) prefix.push_back({"system", fixed_context});
+            const auto compact_cost = [&] {
+                return 2048 + config_.compaction_prompt.size() +
+                    session.budget.estimate(prefix, definitions) + prefix.size() * 192;
+            };
+            const auto compact_budget = static_cast<std::size_t>(
+                config_.context_window_tokens - summary_tokens);
+            if (compact_cost() > compact_budget)
+                throw std::runtime_error("固定资料超过压缩预算，原上下文保留，请调整资料或预算。");
+            std::size_t end = 0;
+            for (std::size_t i = 0; i < target; ++i) {
+                prefix.push_back(history[i]);
+                if (compact_cost() > compact_budget) break;
+                if (std::binary_search(boundaries.begin(), boundaries.end(), i + 1)) end = i + 1;
+            }
+            if (end == 0)
+                pause_compaction("单条历史或完整工具组超过摘要输入预算");
+            prefix.assign(history.begin(), history.begin() + end);
+            turn.compact_count = end;
+            ++turn.compact_attempts;
+            auto instructions = config_.compaction_prompt;
+            if (!turn.compact_error.empty())
+                instructions += "\n上次摘要失败：" + turn.compact_error +
+                    "。请返回更短的有效摘要，保留关键条件与出处，不复制旧原文。";
+            record(records_, "response_activity", {{"phase", "compaction_reading"},
+                   {"replaced_messages", end}, {"summary_inference", turn.compact_attempts}});
+            record(records_, "context_compaction_started",
+                   {{"replaced_messages", end}, {"target_messages", target},
+                    {"summary_inference", turn.compact_attempts},
+                    {"fixed_input_tokens", fixed_tokens},
+                    {"fixed_and_recent_input_tokens", tail_cost(end)},
+                    {"old_history_bytes", input_cost(prefix)},
+                    {"estimated_input_tokens_before", estimated_input},
+                    {"trigger_input_tokens", trigger}, {"target_input_tokens", target_input},
+                    {"input_tokens_limit", budget}, {"summary_tokens_limit", summary_tokens},
+                    {"partial", end < target}});
+            record(records_, "response_activity", {{"phase", "compaction"},
+                   {"replaced_messages", end}, {"summary_inference", turn.compact_attempts}});
+            turn.compacting = compact(client_, std::move(prefix), fixed_context,
+                std::move(instructions), std::move(definitions), summary_tokens,
+                {{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor},
+                 {"purpose", "compaction"}, {"attempt", turn.requests + 1},
+                 {"max_output_tokens", summary_tokens},
+                 {"reserved_summary_tokens", summary_reserve},
+                 {"target_messages", target}, {"replaced_messages", end},
+                 {"partial", end < target}, {"summary_inference", turn.compact_attempts},
+                 {"input_tokens_limit", compact_budget}});
+            ++turn.requests;
+            return std::nullopt;
         }
-        if (end == 0)
-            throw std::runtime_error("单条历史或完整工具组超过压缩预算，原上下文保留。");
-        if (end < turn.compact_min_count)
-            throw std::runtime_error("无法扩大压缩范围以缩小上下文，原上下文保留。");
-        prefix.assign(history.begin(), history.begin() + end);
-        turn.compact_count = end;
-        turn.compact_partial = end < target;
-        record(records_, "response_activity", {{"phase", "compaction"}});
-        turn.compacting = compact(client_, std::move(prefix), fixed_context,
-            std::move(definitions), summary_tokens,
-            {{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor},
-             {"purpose", "compaction"}, {"attempt", turn.requests + 1},
-             {"max_output_tokens", summary_tokens},
-             {"reserved_summary_tokens", summary_reserve},
-             {"target_messages", target}, {"replaced_messages", end},
-             {"partial", turn.compact_partial},
-             {"input_tokens_limit", compact_budget}});
-        ++turn.requests;
-        return std::nullopt;
     }
     session.budget.sent(messages, definitions);
     std::vector<std::string> completed_tools;
@@ -703,7 +779,7 @@ void Agent::restore_state(const Json& value, const Chat& chat) {
             config.context = config_.context;
         state::require(config.model.backend == config_.model.backend,
                        "存档 AI 模型后端与当前配置不匹配。");
-        config.model.api_key = config_.model.api_key;
+        runtime_config(config, config_);
         validate_config(participant_id_, config);
         client = ModelClient::create(config.model, records_);
         state::require(client->identity() == value.at("identity"),
@@ -745,6 +821,9 @@ void Agent::restore_state(const Json& value, const Chat& chat) {
     sessions_.swap(restored);
     config_ = std::move(config);
     client_ = std::move(client);
+    record(records_, "agent_runtime_config",
+           {{"actor", participant_id_}, {"context_window_tokens", config_.context_window_tokens},
+            {"max_output_tokens", config_.max_output_tokens}, {"summary_tokens", config_.summary_tokens}});
 }
 
 std::unique_ptr<Agent> Agent::from_state(
@@ -758,7 +837,10 @@ std::unique_ptr<Agent> Agent::from_state(
         if (source->client_->identity() == value.at("identity") &&
             source->config_.model.backend == config.model.backend) {
             config.model.api_key = source->config_.model.api_key;
-            break;
+            if (source->participant_id_ == participant_id) {
+                runtime_config(config, source->config_);
+                break;
+            }
         }
     }
     return std::make_unique<Agent>(std::move(participant_id), std::move(config),

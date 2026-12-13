@@ -45,6 +45,7 @@ public:
     virtual CompactionReply compact(
         const std::vector<Message>& messages,
         const std::string& fixed_context = {},
+        const std::string& instructions = {},
         const std::vector<ToolDefinition>& tools = {},
         int max_output_tokens = 0,
         nlohmann::json context = nlohmann::json::object()) const;

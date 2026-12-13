@@ -190,6 +190,11 @@ GameConfig load_config(const std::filesystem::path& path) {
     if (config.context.find_first_not_of(" \t\r\n") == std::string::npos) {
         throw std::runtime_error("KP 剧本概述不能为空。");
     }
+    config.compaction_prompt = read_text(resolve_path(resources,
+        kp.contains("compaction_prompt_file") ? string_field(kp, "compaction_prompt_file")
+                                             : "prompts/compaction.txt"));
+    if (config.compaction_prompt.find_first_not_of(" \t\r\n") == std::string::npos)
+        throw std::runtime_error("压缩提示词不能为空。");
     GameConfig game;
     if (document.contains("response_schedule")) {
         const auto& schedule = object_field(document, "response_schedule");

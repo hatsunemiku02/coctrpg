@@ -183,6 +183,7 @@ ModelReply ModelClient::complete(const std::vector<Message>& messages,
 
 CompactionReply ModelClient::compact(const std::vector<Message>&,
                                     const std::string&,
+                                    const std::string&,
                                     const std::vector<ToolDefinition>&, int, Json) const {
     throw std::runtime_error("当前模型后端尚未接入上下文压缩，原上下文保留。");
 }

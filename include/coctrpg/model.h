@@ -32,9 +32,10 @@ struct AgentConfig {
     int max_tool_calls = 16;
     // 每次请求携带的只读原文，独立于历史与摘要保存。
     std::string context{};
-    int context_window_tokens = 32768;
+    std::string compaction_prompt{};
+    int context_window_tokens = 65536;
     int max_output_tokens = 8192;
-    int summary_tokens = 4096;
+    int summary_tokens = 2048;
     int recent_messages = 16;
 };
 

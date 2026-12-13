@@ -147,10 +147,14 @@ ModelReply OpenAIResponsesModelClient::parse_response(const Json& response) cons
 
 CompactionReply OpenAIResponsesModelClient::compact(
     const std::vector<Message>& messages, const std::string& fixed_context,
+    const std::string& summary_instructions,
     const std::vector<ToolDefinition>&,
     int max_output_tokens, Json context) const {
     Json document{{"model", config_.name}, {"input", input_items(messages)}};
-    auto instructions = fixed_context;
+    auto instructions = summary_instructions;
+    if (!fixed_context.empty()) {
+        instructions += "\n\n只读固定背景（不属于待压缩历史，不要重复到摘要）：\n" + fixed_context;
+    }
     // 原生 compact 接口没有 max_output_tokens 参数，只接受压缩目标指令。
     if (max_output_tokens > 0) {
         if (!instructions.empty()) instructions += "\n\n";

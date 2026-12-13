@@ -9,9 +9,9 @@
   "agent": {
     "max_requests": 8,
     "max_tool_calls": 16,
-    "context_window_tokens": 32768,
+    "context_window_tokens": 65536,
     "max_output_tokens": 8192,
-    "summary_tokens": 4096,
+    "summary_tokens": 2048,
     "recent_messages": 16
   },
   "response_schedule": {
@@ -25,6 +25,7 @@
   },
   "kp": {
     "prompt_file": "prompts/kp.txt",
+    "compaction_prompt_file": "prompts/compaction.txt",
     "overview_file": "scenarios/wei-shui-zou-xiang/overview.md",
     "case_prompts": {
       "start": "prompts/cases/start.txt"

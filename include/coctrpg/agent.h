@@ -26,7 +26,7 @@ public:
     void cancel(GroupId group) const;
     bool waiting_for_tool(GroupId group) const;
     bool request_limit_reached(GroupId group) const;
-    // 保留当前轮次、提示与执行结果；继续时仅将请求计数归零，收束时禁用工具。
+    // 保留当前轮次、提示与执行结果；继续时重置请求与压缩计数，收束时禁用工具。
     void resolve_request_limit(GroupId group, RequestLimitAction action) const;
     nlohmann::json save_state(const Chat& chat) const;
     void restore_state(const nlohmann::json& state, const Chat& chat);
