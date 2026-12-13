@@ -10,7 +10,7 @@ namespace coctrpg::ai {
 
 OllamaModelClient::OllamaModelClient(ModelConfig config, Records records)
     : ModelClient(std::move(config), std::move(records)) {
-    if (config_.reasoning_effort.empty()) {
+    if (config_.reasoning_effort.empty() && !config_.thinking_budget) {
         config_.reasoning_effort = "high";
     }
 }
@@ -30,12 +30,19 @@ ModelReply OllamaModelClient::parse_response(const nlohmann::json& response) con
 }
 
 CompactionReply OllamaModelClient::compact(
-    const std::vector<Message>& messages, const std::vector<ToolDefinition>& tools,
+    const std::vector<Message>& messages, const std::string& fixed_context,
+    const std::vector<ToolDefinition>& tools,
     nlohmann::json context) const {
     using Json = nlohmann::json;
     validate_messages(messages);
     Json input = Json::array();
     std::vector<Message> sources;
+    // 本地压缩接口不读取 instructions，背景须显式作为输入资料发送。
+    if (!fixed_context.empty()) {
+        input.push_back({{"type", "message"}, {"role", "system"},
+                         {"content", fixed_context}});
+        sources.push_back({"system", fixed_context});
+    }
     // Responses 要求整个请求的 call_id 唯一；旧轮次可以复用模型生成的编号。
     std::map<std::string, std::string> calls;
     for (const auto& message : messages) {
@@ -107,7 +114,10 @@ CompactionReply OllamaModelClient::compact(
                    Json(sources[source_index]) != Json(message)) ++source_index;
             if (source_index == sources.size())
                 throw std::runtime_error("Ollama 修改或重排了需要原样保留的资料，原上下文保留。");
+            const bool background = !fixed_context.empty() && source_index == 0;
             ++source_index;
+            // 固定背景始终由 Agent 注入，不能复制到压缩后的历史。
+            if (background) continue;
             // Responses 将同批调用拆成多个项目；Chat Completions 需要一条 assistant。
             if (!message.tool_calls.empty() && !result.messages.back().tool_calls.empty() &&
                 result.messages.back().role == "assistant") {

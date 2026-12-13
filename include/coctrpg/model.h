@@ -13,7 +13,7 @@ enum class ModelBackend { ollama, openai, openai_responses };
 
 struct ModelConfig {
     std::string base_url = "http://127.0.0.1:11434/v1";
-    std::string name = "qwen3.6:35b";
+    std::string name = "qwen4:35b-a3b";
     std::string api_key;
     int timeout_seconds = 180;
     // 当前模型适用单价；未知时留空，禁止猜测价格。
@@ -21,6 +21,8 @@ struct ModelConfig {
     ModelBackend backend = ModelBackend::ollama;
     // 空值使用服务默认；Ollama 子类默认开启 high 思考。
     std::string reasoning_effort{};
+    // 支持此参数的服务可直接指定思考 token 预算，与 reasoning_effort 互斥。
+    std::optional<int> thinking_budget{};
 };
 
 struct AgentConfig {
@@ -28,9 +30,10 @@ struct AgentConfig {
     std::string system_prompt;
     int max_requests = 8;
     int max_tool_calls = 16;
+    // 每次请求携带的只读原文，独立于历史与摘要保存。
     std::string context{};
     int context_window_tokens = 32768;
-    int max_output_tokens = 4096;
+    int max_output_tokens = 8192;
     int summary_tokens = 4096;
     int recent_messages = 16;
 };

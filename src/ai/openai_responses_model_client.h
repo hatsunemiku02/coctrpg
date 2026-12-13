@@ -8,6 +8,7 @@ class OpenAIResponsesModelClient final : public ModelClient {
 public:
     explicit OpenAIResponsesModelClient(ModelConfig config, Records records);
     CompactionReply compact(const std::vector<Message>& messages,
+                            const std::string& fixed_context,
                             const std::vector<ToolDefinition>& tools,
                             nlohmann::json context) const override;
 

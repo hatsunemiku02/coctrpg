@@ -40,8 +40,10 @@ public:
                         const std::vector<ToolDefinition>& tools = {},
                         int max_output_tokens = 0,
                         nlohmann::json context = nlohmann::json::object()) const;
+    // fixed_context 只提供背景，不属于待压缩历史或返回的 messages。
     virtual CompactionReply compact(
         const std::vector<Message>& messages,
+        const std::string& fixed_context = {},
         const std::vector<ToolDefinition>& tools = {},
         nlohmann::json context = nlohmann::json::object()) const;
     nlohmann::json identity() const;

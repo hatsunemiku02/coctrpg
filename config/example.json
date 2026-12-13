@@ -24,6 +24,7 @@
   },
   "kp": {
     "prompt_file": "prompts/kp.txt",
+    "overview_file": "scenarios/intro-overview.md",
     "case_prompts": {
       "start": "prompts/cases/start.txt"
     },

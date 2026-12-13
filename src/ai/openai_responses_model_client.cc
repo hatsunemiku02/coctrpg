@@ -144,11 +144,13 @@ ModelReply OpenAIResponsesModelClient::parse_response(const Json& response) cons
 }
 
 CompactionReply OpenAIResponsesModelClient::compact(
-    const std::vector<Message>& messages, const std::vector<ToolDefinition>&,
+    const std::vector<Message>& messages, const std::string& fixed_context,
+    const std::vector<ToolDefinition>&,
     Json context) const {
+    Json document{{"model", config_.name}, {"input", input_items(messages)}};
+    if (!fixed_context.empty()) document["instructions"] = fixed_context;
     CompactionReply result;
-    perform({{"model", config_.name}, {"input", input_items(messages)}},
-            config_.base_url + "/responses/compact", std::move(context),
+    perform(document, config_.base_url + "/responses/compact", std::move(context),
             [&](const Json& response, std::chrono::milliseconds elapsed) {
         const auto& output = response.at("output");
         if (!output.is_array() || output.empty())

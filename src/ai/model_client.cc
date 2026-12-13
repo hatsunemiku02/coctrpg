@@ -161,6 +161,12 @@ ModelClient::ModelClient(ModelConfig config, Records records)
         config_.reasoning_effort != "medium" && config_.reasoning_effort != "high") {
         throw std::invalid_argument("模型 reasoning_effort 须为 none、low、medium 或 high。");
     }
+    if (config_.thinking_budget && *config_.thinking_budget < 1) {
+        throw std::invalid_argument("模型 thinking_budget 必须是正整数。");
+    }
+    if (config_.thinking_budget && !config_.reasoning_effort.empty()) {
+        throw std::invalid_argument("模型 thinking_budget 与 reasoning_effort 不能同时设置。");
+    }
 }
 
 ModelReply ModelClient::complete(const std::vector<Message>& messages,
@@ -176,6 +182,7 @@ ModelReply ModelClient::complete(const std::vector<Message>& messages,
 }
 
 CompactionReply ModelClient::compact(const std::vector<Message>&,
+                                    const std::string&,
                                     const std::vector<ToolDefinition>&, Json) const {
     throw std::runtime_error("当前模型后端尚未接入上下文压缩，原上下文保留。");
 }

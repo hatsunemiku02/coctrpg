@@ -1,0 +1,46 @@
+{
+  "model": {
+    "backend": "openai",
+    "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "name": "qwen4-35b-a3b",
+    "api_key_env": "DASHSCOPE_API_KEY",
+    "thinking_budget": 4096,
+    "timeout_seconds": 180,
+    "pricing": {
+      "currency": "CNY",
+      "input_per_million": 0.4,
+      "output_per_million": 2.4
+    }
+  },
+  "agent": {
+    "max_requests": 8,
+    "max_tool_calls": 16,
+    "context_window_tokens": 65536,
+    "max_output_tokens": 4096,
+    "summary_tokens": 4096,
+    "recent_messages": 16
+  },
+  "response_schedule": {
+    "quiet_ms": 2000,
+    "max_wait_ms": 15000,
+    "max_concurrent": 1
+  },
+  "retrieval": {
+    "backend": "fts5",
+    "scenario_backend": "fts5_trigram"
+  },
+  "kp": {
+    "prompt_file": "prompts/kp.txt",
+    "overview_file": "scenarios/wei-shui-zou-xiang/overview.md",
+    "case_prompts": {
+      "start": "prompts/cases/start.txt"
+    },
+    "scenario_file": "scenarios/wei-shui-zou-xiang/keeper-brief.md",
+    "scenario_directory": "scenarios/wei-shui-zou-xiang/chapters"
+  },
+  "paths": {
+    "resources": "../resources",
+    "rules_directory": "rules",
+    "data": "../data"
+  }
+}

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -123,6 +124,14 @@ GameConfig load_config(const std::filesystem::path& path) {
     if (model.contains("reasoning_effort")) {
         config.model.reasoning_effort = string_field(model, "reasoning_effort");
     }
+    if (model.contains("thinking_budget")) {
+        const auto& budget = model["thinking_budget"];
+        if (!budget.is_number_integer() || budget < 1 ||
+            budget > std::numeric_limits<int>::max()) {
+            throw std::runtime_error("配置项 thinking_budget 必须是正整数。");
+        }
+        config.model.thinking_budget = budget.get<int>();
+    }
     if (model.contains("pricing")) {
         const auto& price = object_field(model, "pricing");
         config.model.pricing["currency"] = string_field(price, "currency");
@@ -176,6 +185,10 @@ GameConfig load_config(const std::filesystem::path& path) {
     config.system_prompt = read_text(resolve_path(resources, string_field(kp, "prompt_file")));
     if (config.system_prompt.find_first_not_of(" \t\r\n") == std::string::npos) {
         throw std::runtime_error("KP 提示词不能为空。");
+    }
+    config.context = read_text(resolve_path(resources, string_field(kp, "overview_file")));
+    if (config.context.find_first_not_of(" \t\r\n") == std::string::npos) {
+        throw std::runtime_error("KP 剧本概述不能为空。");
     }
     GameConfig game;
     if (document.contains("response_schedule")) {

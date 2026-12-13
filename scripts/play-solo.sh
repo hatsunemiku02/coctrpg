@@ -5,7 +5,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 cli_args=()
 local_mode=false
 load_directory=""
-config_path="config/ollama.json"
+config_path="config/qwen4.json"
 config_explicit=false
 while [[ $# != 0 ]]; do
     case "$1" in

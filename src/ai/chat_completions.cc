@@ -68,6 +68,10 @@ Json request(const ModelConfig& config, const std::vector<Message>& messages,
     if (!config.reasoning_effort.empty()) {
         document["reasoning_effort"] = config.reasoning_effort;
     }
+    if (config.thinking_budget) {
+        document["enable_thinking"] = true;
+        document["thinking_budget"] = *config.thinking_budget;
+    }
     return document;
 }
 

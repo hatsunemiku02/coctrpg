@@ -107,13 +107,15 @@ std::future<ModelReply> send(std::shared_ptr<ModelClient> client,
 
 std::future<CompactionReply> compact(
     std::shared_ptr<ModelClient> client, std::vector<Message> messages,
+    std::string fixed_context,
     std::vector<ToolDefinition> tools, Json context) {
     auto ticket = std::make_shared<RequestTicket>();
     std::packaged_task<CompactionReply()> task(
         [ticket = std::move(ticket), client = std::move(client),
-         messages = std::move(messages), tools = std::move(tools),
+         messages = std::move(messages), fixed_context = std::move(fixed_context),
+         tools = std::move(tools),
          context = std::move(context)] {
-            return client->compact(messages, tools, context);
+            return client->compact(messages, fixed_context, tools, context);
         });
     auto result = task.get_future();
     std::thread(std::move(task)).detach();
@@ -124,7 +126,9 @@ Json configuration(const AgentConfig& config) {
     const auto& model = config.model;
     return {{"model", {{"base_url", model.base_url}, {"name", model.name},
                       {"backend", model.backend}, {"timeout_seconds", model.timeout_seconds},
-                      {"reasoning_effort", model.reasoning_effort}, {"pricing", model.pricing}}},
+                      {"reasoning_effort", model.reasoning_effort}, {"pricing", model.pricing},
+                      {"thinking_budget", model.thinking_budget ? Json(*model.thinking_budget)
+                                                                : Json{}}}},
             {"system_prompt", config.system_prompt}, {"context", config.context},
             {"max_requests", config.max_requests}, {"max_tool_calls", config.max_tool_calls},
             {"context_window_tokens", config.context_window_tokens},
@@ -140,6 +144,10 @@ AgentConfig configuration(const Json& value) {
     config.model.backend = model.at("backend").get<ModelBackend>();
     config.model.timeout_seconds = model.at("timeout_seconds").get<int>();
     config.model.reasoning_effort = model.at("reasoning_effort").get<std::string>();
+    if (model.contains("thinking_budget") && !model.at("thinking_budget").is_null()) {
+        state::require(model.at("thinking_budget").is_number_integer());
+        config.model.thinking_budget = model.at("thinking_budget").get<int>();
+    }
     config.model.pricing = model.at("pricing");
     config.system_prompt = value.at("system_prompt").get<std::string>();
     config.context = value.at("context").get<std::string>();
@@ -463,8 +471,11 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             base.push_back({"system", state});
         }
     }
-    if (!config_.context.empty()) {
-        base.push_back({"system", config_.context});
+    const auto fixed_context = config_.context.empty() ? std::string{} :
+        "固定资料（只读背景，不属于聊天历史；程序每次请求单独提供原文，"
+        "压缩时仅整理历史，无需在摘要中重复这些资料）：\n" + config_.context;
+    if (!fixed_context.empty()) {
+        base.push_back({"system", fixed_context});
     }
     if (!turn.extra_prompt.empty()) {
         base.push_back({"system", turn.extra_prompt});
@@ -514,9 +525,14 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             throw std::runtime_error("完整工具组无法放入上下文预算，原上下文保留。");
         // Ollama 会把每条消息包装成带引用的资料，并附上摘要提示和工具定义。
         // 额外预留这些开销；过长历史分批提交，禁止在服务端溢出后删旧资料。
-        std::size_t cost = 2048 + input_cost({}, definitions);
+        std::vector<Message> background;
+        if (!fixed_context.empty()) background.push_back({"system", fixed_context});
+        std::size_t cost = 2048 + input_cost(background, definitions) +
+                           background.size() * 192;
         const auto compact_budget = static_cast<std::size_t>(
             config_.context_window_tokens - config_.summary_tokens);
+        if (cost > compact_budget)
+            throw std::runtime_error("固定资料超过压缩预算，原上下文保留，请调整资料或预算。");
         std::size_t end = 0;
         for (std::size_t i = 0; i < target; ++i) {
             cost += input_cost(history[i]) + 192;
@@ -529,7 +545,8 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             throw std::runtime_error("本轮模型请求达到上限，原上下文保留。");
         std::vector<Message> prefix(history.begin(), history.begin() + end);
         turn.compact_count = end;
-        turn.compacting = compact(client_, std::move(prefix), std::move(definitions),
+        turn.compacting = compact(client_, std::move(prefix), fixed_context,
+            std::move(definitions),
             {{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor},
              {"purpose", "compaction"}, {"attempt", turn.requests + 1},
              {"max_output_tokens", config_.summary_tokens},
@@ -587,6 +604,9 @@ void Agent::restore_state(const Json& value, const Chat& chat) {
     auto client = client_;
     if (value.contains("config")) {
         config = configuration(value.at("config"));
+        // 旧存档没有固定资料时，保留当前配置加载的原文。
+        if (config.context.find_first_not_of(" \t\r\n") == std::string::npos)
+            config.context = config_.context;
         state::require(config.model.backend == config_.model.backend,
                        "存档 AI 模型后端与当前配置不匹配。");
         config.model.api_key = config_.model.api_key;
