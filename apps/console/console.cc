@@ -194,14 +194,87 @@ void print_approval(std::ostream& output, const nlohmann::json& request) {
            << " 拒绝；等待时不会调用模型。\n";
 }
 
+void print_debug_value(std::ostream& output, const nlohmann::json& value) {
+    if (value.is_string()) {
+        const auto text = value.get<std::string>();
+        const auto parsed = nlohmann::json::parse(text, nullptr, false);
+        output << (parsed.is_object() || parsed.is_array() ? parsed.dump(2) : text);
+    } else {
+        output << value.dump(2);
+    }
+    output << '\n';
+}
+
+void print_debug(std::ostream& output, const nlohmann::json& entry) {
+    const auto type = entry.at("type").get<std::string>();
+    if (type != "http_started" && type != "http_completed" &&
+        type.rfind("tool_", 0) != 0 && type.rfind("response_", 0) != 0 &&
+        type.rfind("context_", 0) != 0) return;
+    const auto& context = entry.at("context");
+    const auto& data = entry.at("data");
+    output << "\n[调试 #" << entry.at("stamp").at("sequence")
+           << "，" << context.value("actor", std::string{"AI"})
+           << "，群 " << context.value("group", GroupId{0}) << "] " << type << '\n';
+    if (type == "http_started") {
+        output << "模型：" << data.at("model").get<std::string>()
+               << "；请求 #" << data.at("request_id").get<std::string>() << '\n';
+        return;
+    }
+    if (type == "http_completed") {
+        output << "请求 #" << data.at("request_id").get<std::string>()
+               << "；HTTP " << data.at("http_status") << '\n';
+        const auto response = nlohmann::json::parse(
+            data.at("raw_response").get<std::string>(), nullptr, false);
+        if (response.is_object() && response.contains("choices") &&
+            response.at("choices").is_array()) {
+            for (const auto& choice : response.at("choices")) {
+                if (!choice.is_object()) { print_debug_value(output, choice); continue; }
+                for (const auto& field : choice.items()) {
+                    if (field.key() != "message" || !field.value().is_object()) {
+                        output << field.key() << "：\n";
+                        print_debug_value(output, field.value());
+                        continue;
+                    }
+                    for (const auto& part : field.value().items()) {
+                        output << (part.key() == "content" ? "正文" :
+                                   part.key() == "reasoning" || part.key() == "reasoning_content"
+                                       ? "思考" : part.key() == "tool_calls"
+                                       ? "function call" : part.key()) << "：\n";
+                        print_debug_value(output, part.value());
+                    }
+                }
+            }
+            for (const auto& field : response.items()) {
+                if (field.key() == "choices") continue;
+                output << field.key() << "：\n";
+                print_debug_value(output, field.value());
+            }
+        } else {
+            // Responses 输出或错误正文也完整显示，不依赖单一模型的字段。
+            print_debug_value(output, response.is_discarded()
+                                          ? data.at("raw_response") : response);
+        }
+        if (data.contains("error")) {
+            output << "错误：\n";
+            print_debug_value(output, data.at("error"));
+        }
+        return;
+    }
+    for (const auto& field : data.items()) {
+        output << field.key() << "：\n";
+        print_debug_value(output, field.value());
+    }
+}
+
 }  // namespace
 
 void Console::print_help() {
     std::cout
-        << "用法：coctrpg_cli [--local | --config 配置文件] [--command 指令] [--help]\n"
+        << "用法：coctrpg_cli [--local | --config 配置文件] [--command 指令] [--debug] [--help]\n"
         << "--local：无需密钥，模拟多个真人；默认模式使用 AI KP。\n"
         << "默认配置：config/local.json，不存在时使用 config/example.json。\n"
         << "--command：启动时执行一条控制台指令，可重复指定。\n"
+        << "--debug：在控制台完整显示模型正文、思考和工具调用，默认关闭。\n"
         << "带空格的名称或物品用双引号包住。\n\n"
         << "/people                         查看参与者\n"
         << "/add ID 名称 [pl|npc]           添加真人参与者（管理员）\n"
@@ -216,6 +289,7 @@ void Console::print_help() {
         << "/start                          管理员请 AI KP 导入角色并开始主持\n"
         << "/reply [AI的ID] [case名称]      请求 AI 回应，指定 case 仅管理员可用\n"
         << "/wait                           等待已积累和排队的 AI 回复完成\n"
+        << "/debug [on|off]                 查看/切换本机调试输出（管理员）\n"
         << "/approvals                      查看剧本扩大读取申请（管理员）\n"
         << "/approve [编号] | /reject [编号]  批准/拒绝；只有一项时可省略编号\n"
         << "/save [目录]                    自动整理进度并保存完整游戏（管理员）\n"
@@ -254,7 +328,7 @@ void Console::print_help() {
         << "对话与行为日志自动保存到 data/logs；/save 保存全部历史与游戏状态。\n";
 }
 
-Console::Console(bool local, const std::filesystem::path& config_path)
+Console::Console(bool local, const std::filesystem::path& config_path, bool debug)
     : records_(std::make_shared<Recorder>("data/logs")),
       game_(std::make_unique<Game>(game_config(local, config_path, records_))),
       local_(local),
@@ -269,6 +343,14 @@ Console::Console(bool local, const std::filesystem::path& config_path)
     if (!local) {
         std::cout << "准备好角色卡后，管理员输入 /start，由 AI KP 先开场。\n";
     }
+    if (debug) set_debug(true);
+}
+
+void Console::set_debug(bool enabled) {
+    debug_ = enabled;
+    records_->capture_events(enabled);
+    std::cout << "调试模式" << (enabled ? "已开启：模型正文、思考、function call 和结果完整输出到本机控制台。\n"
+                                      : "已关闭。\n");
 }
 
 void Console::run(const std::vector<std::string>& startup_commands) {
@@ -290,6 +372,7 @@ void Console::run(const std::vector<std::string>& startup_commands) {
         if (status == InputStatus::waiting) {
             continue;
         }
+        terminal.status({});
         const auto input = trim(line);
         if (input.empty()) {
             continue;
@@ -314,6 +397,7 @@ void Console::run(const std::vector<std::string>& startup_commands) {
             std::cerr << "操作失败：" << error.what() << "\n";
         }
     }
+    terminal.status({});
     record(records_, "console_exited");
     std::cout << "\n已退出。对话和行为日志已落盘；继续游戏请先 /save，再 /load。\n";
 }
@@ -471,6 +555,20 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
     auto events = game_->responses.poll();
     std::ostringstream output;
     std::ostringstream errors;
+    std::ostringstream debug;
+    if (debug_ && actor_ != game_->admin_id()) {
+        debug_ = false;
+        records_->capture_events(false);
+        output << "已离开管理员身份，调试模式已关闭。\n";
+    }
+    if (debug_) {
+        for (const auto& entry : records_->take_events()) {
+            const auto& context = entry.at("context");
+            if (context.contains("group") &&
+                !before.count(context.at("group").get<GroupId>())) continue;
+            print_debug(debug, entry);
+        }
+    }
     if (actor_ == game_->admin_id()) {
         for (const auto& request : game_->retrieval_approvals.pending(actor_)) {
             const auto id = request.at("id").get<std::uint64_t>();
@@ -514,9 +612,16 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
         output << "]\n";
     }
     if (terminal) {
+        const auto ticks = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count() / 200;
+        const char* frames[] = {".  ", ".. ", "..."};
+        terminal->status(game_->responses.has_work()
+            ? std::string("[等待 AI KP 回复 ") + frames[ticks % 3] + "] " : std::string{});
+        terminal->print(debug.str());
         terminal->print(output.str());
         terminal->print(errors.str(), true);
     } else {
+        std::cout << debug.str();
         std::cout << output.str();
         std::cerr << errors.str();
     }
@@ -524,9 +629,10 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
 }
 
 std::vector<ResponseEvent> Console::wait_responses() {
+    Input terminal;
     std::vector<ResponseEvent> events;
     do {
-        auto batch = poll_responses();
+        auto batch = poll_responses(&terminal);
         for (auto& event : batch) {
             events.push_back(std::move(event));
         }
@@ -535,6 +641,7 @@ std::vector<ResponseEvent> Console::wait_responses() {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     } while (true);
+    terminal.status({});
     return events;
 }
 
@@ -621,6 +728,16 @@ bool Console::command(const std::vector<std::string>& args) {
     if (cmd == "/help") {
         require_size(args, 1, 1);
         print_help();
+    } else if (cmd == "/debug") {
+        require_size(args, 1, 2);
+        if (actor_ != game_->admin_id()) throw std::runtime_error("只有管理员可以查看模型调试信息。");
+        if (args.size() == 1) {
+            std::cout << "调试模式：" << (debug_ ? "开启" : "关闭") << "；/debug on 或 /debug off 切换。\n";
+        } else if (args[1] == "on" || args[1] == "off") {
+            set_debug(args[1] == "on");
+        } else {
+            throw std::invalid_argument("用法：/debug [on|off]");
+        }
     } else if (cmd == "/people") {
         require_size(args, 1, 1);
         for (const auto& person : game_->chat.participants()) {

@@ -18,10 +18,17 @@ public:
 
     InputStatus read(std::string& line, int timeout_ms, const std::string& prompt);
     void print(const std::string& text, bool error = false);
+    void status(const std::string& text);
 
 private:
+    void clear();
     std::string buffer_;
     std::string prompt_;
+    std::string rendered_prompt_;
+    std::string status_;
+    bool status_visible_ = false;
+    int start_row_ = -1;
+    int start_column_ = 0;
     bool ended_ = false;
     bool active_ = false;
     editline* editor_ = nullptr;

@@ -7,12 +7,20 @@
 
 namespace coctrpg::console {
 
-Input::~Input() = default;
+Input::~Input() {
+    if (status_visible_) clear();
+}
 
 InputStatus Input::read(std::string& line, int timeout_ms, const std::string& prompt) {
     prompt_ = prompt;
     if (!active_) {
-        std::cout << prompt_ << std::flush;
+        if (status_visible_) clear();
+        CONSOLE_SCREEN_BUFFER_INFO screen{};
+        const bool interactive = GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &screen);
+        start_row_ = interactive ? screen.dwCursorPosition.Y : -1;
+        start_column_ = screen.dwCursorPosition.X;
+        rendered_prompt_ = (interactive ? status_ : std::string{}) + prompt_;
+        std::cout << rendered_prompt_ << std::flush;
         active_ = true;
     }
     const auto handle = GetStdHandle(STD_INPUT_HANDLE);
@@ -89,16 +97,62 @@ InputStatus Input::read(std::string& line, int timeout_ms, const std::string& pr
     return ended_ ? InputStatus::ended : InputStatus::waiting;
 }
 
-void Input::print(const std::string& text, bool error) {
-    if (text.empty()) {
-        return;
-    }
-    if (active_) {
+void Input::clear() {
+    const auto handle = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO screen{};
+    if ((active_ || status_visible_) && start_row_ >= 0 &&
+        GetConsoleScreenBufferInfo(handle, &screen)) {
+        const COORD start{static_cast<SHORT>(start_column_), static_cast<SHORT>(start_row_)};
+        const DWORD length = (screen.dwCursorPosition.Y - start.Y + 1) * screen.dwSize.X - start.X;
+        DWORD written = 0;
+        FillConsoleOutputCharacterW(handle, L' ', length, start, &written);
+        FillConsoleOutputAttribute(handle, screen.wAttributes, length, start, &written);
+        SetConsoleCursorPosition(handle, start);
+    } else if (active_) {
         std::cout << '\n';
     }
+    status_visible_ = false;
+}
+
+void Input::print(const std::string& text, bool error) {
+    if (text.empty()) return;
+    const bool redraw_status = status_visible_;
+    clear();
     (error ? std::cerr : std::cout) << text << std::flush;
+    CONSOLE_SCREEN_BUFFER_INFO screen{};
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &screen)) {
+        start_row_ = screen.dwCursorPosition.Y;
+        start_column_ = screen.dwCursorPosition.X;
+    }
     if (active_) {
-        std::cout << prompt_ << buffer_ << std::flush;
+        std::cout << rendered_prompt_ << buffer_ << std::flush;
+    } else if (redraw_status) {
+        std::cout << status_ << std::flush;
+        status_visible_ = true;
+    }
+}
+
+void Input::status(const std::string& text) {
+    if (text == status_) return;
+    CONSOLE_SCREEN_BUFFER_INFO screen{};
+    if (!GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &screen)) {
+        if (status_.empty() && !text.empty()) print(text + '\n');
+        status_ = text;
+        return;
+    }
+    clear();
+    status_ = text;
+    rendered_prompt_ = status_ + prompt_;
+    if (!active_) {
+        GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &screen);
+        start_row_ = screen.dwCursorPosition.Y;
+        start_column_ = screen.dwCursorPosition.X;
+    }
+    if (active_) {
+        std::cout << rendered_prompt_ << buffer_ << std::flush;
+    } else if (!text.empty()) {
+        std::cout << text << std::flush;
+        status_visible_ = true;
     }
 }
 

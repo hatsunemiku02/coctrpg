@@ -45,6 +45,7 @@ int cursor_row(const std::wstring& text, int columns) {
 }  // namespace
 
 Input::~Input() {
+    if (status_visible_) clear();
     if (editor_) {
         el_end(editor_);
     }
@@ -52,6 +53,7 @@ Input::~Input() {
 
 InputStatus Input::read(std::string& line, int timeout_ms, const std::string& prompt) {
     prompt_ = prompt;
+    rendered_prompt_ = status_ + prompt_;
     if (!editor_ && ::isatty(STDIN_FILENO) && ::isatty(STDOUT_FILENO)) {
         std::setlocale(LC_CTYPE, "");
         if (MB_CUR_MAX == 1 && !std::setlocale(LC_CTYPE, "UTF-8")) {
@@ -65,7 +67,7 @@ InputStatus Input::read(std::string& line, int timeout_ms, const std::string& pr
         el_set(editor_, EL_PROMPT, +[](EditLine* editor) -> const char* {
             Input* input = nullptr;
             el_get(editor, EL_CLIENTDATA, &input);
-            return input->prompt_.c_str();
+            return input->rendered_prompt_.c_str();
         });
         el_set(editor_, EL_EDITOR, "emacs");
         el_set(editor_, EL_SIGNAL, 1);
@@ -75,6 +77,7 @@ InputStatus Input::read(std::string& line, int timeout_ms, const std::string& pr
         }
     }
     if (!active_) {
+        if (status_visible_) clear();
         if (editor_) {
             el_set(editor_, EL_UNBUFFERED, 1);
         } else {
@@ -137,16 +140,13 @@ InputStatus Input::read(std::string& line, int timeout_ms, const std::string& pr
     return ended_ ? InputStatus::ended : InputStatus::waiting;
 }
 
-void Input::print(const std::string& text, bool error) {
-    if (text.empty()) {
-        return;
-    }
+void Input::clear() {
     if (editor_ && active_) {
         winsize size{};
         ::ioctl(STDOUT_FILENO, TIOCGWINSZ, &size);
         const auto* input = el_wline(editor_);
-        std::wstring prefix(prompt_.size(), L'\0');
-        const char* bytes = prompt_.c_str();
+        std::wstring prefix(rendered_prompt_.size(), L'\0');
+        const char* bytes = rendered_prompt_.c_str();
         std::mbstate_t state{};
         const auto count = std::mbsrtowcs(prefix.data(), &bytes, prefix.size(), &state);
         if (count == static_cast<std::size_t>(-1)) {
@@ -161,13 +161,45 @@ void Input::print(const std::string& text, bool error) {
             std::cout << "\033[" << row << 'A';
         }
         std::cout << "\033[J" << std::flush;
+    } else if (status_visible_) {
+        std::cout << "\r\033[2K" << std::flush;
+        status_visible_ = false;
     }
+}
+
+void Input::print(const std::string& text, bool error) {
+    if (text.empty()) return;
+    const bool redraw_status = status_visible_;
+    clear();
     (error ? std::cerr : std::cout) << text << std::flush;
     if (editor_ && active_) {
         el_set(editor_, EL_REFRESH);
         std::fflush(stdout);
     } else {
         active_ = false;
+        if (redraw_status) {
+            std::cout << status_ << std::flush;
+            status_visible_ = true;
+        }
+    }
+}
+
+void Input::status(const std::string& text) {
+    if (text == status_) return;
+    if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) {
+        if (status_.empty() && !text.empty()) print(text + '\n');
+        status_ = text;
+        return;
+    }
+    clear();
+    status_ = text;
+    rendered_prompt_ = status_ + prompt_;
+    if (editor_ && active_) {
+        el_set(editor_, EL_REFRESH);
+        std::fflush(stdout);
+    } else if (!text.empty()) {
+        std::cout << text << std::flush;
+        status_visible_ = true;
     }
 }
 

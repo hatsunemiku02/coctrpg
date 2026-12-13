@@ -16,7 +16,7 @@ class Input;
 // 游戏状态由 Game 及其装配的模块持有。
 class Console {
 public:
-    Console(bool local, const std::filesystem::path& config_path);
+    Console(bool local, const std::filesystem::path& config_path, bool debug = false);
 
     static void print_help();
     void run(const std::vector<std::string>& startup_commands = {});
@@ -35,6 +35,7 @@ private:
     void rules_command(const std::vector<std::string>& args);
     void progress_command(const std::vector<std::string>& args);
     bool command(const std::vector<std::string>& args);
+    void set_debug(bool enabled);
 
     Records records_;
     std::unique_ptr<Game> game_;
@@ -43,6 +44,7 @@ private:
     std::string actor_;
     GroupId group_;
     std::set<std::uint64_t> shown_approvals_;
+    bool debug_ = false;
 };
 
 }  // namespace coctrpg::console

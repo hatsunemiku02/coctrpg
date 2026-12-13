@@ -105,6 +105,19 @@ bool Recorder::healthy() const {
     return healthy_;
 }
 
+void Recorder::capture_events(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    capture_events_ = enabled;
+    captured_events_.clear();
+}
+
+std::vector<nlohmann::json> Recorder::take_events() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<Json> events;
+    events.swap(captured_events_);
+    return events;
+}
+
 RecordStamp Recorder::write(std::ofstream& file, const std::string& type, Json data) noexcept {
     RecordStamp stamp;
     try {
@@ -113,10 +126,12 @@ RecordStamp Recorder::write(std::ofstream& file, const std::string& type, Json d
         if (!data.is_object()) data = {{"value", data}};
         Json entry{{"stamp", stamp}, {"timestamp", utc(stamp.timestamp_us)},
                    {"type", type}, {"context", context}, {"data", std::move(data)}};
-        file << sanitize_locked(std::move(entry)).dump(
+        entry = sanitize_locked(std::move(entry));
+        file << entry.dump(
             -1, ' ', false, Json::error_handler_t::replace) << '\n';
         file.flush();
         if (!file) throw std::runtime_error("日志文件写入失败");
+        if (capture_events_ && &file == &events_) captured_events_.push_back(std::move(entry));
     } catch (...) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (healthy_) std::cerr << "日志写入失败：部分记录可能缺失，请检查磁盘和文件权限。\n";

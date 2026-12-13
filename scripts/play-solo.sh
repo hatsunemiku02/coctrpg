@@ -7,16 +7,18 @@ local_mode=false
 load_directory=""
 config_path="config/qwen4.json"
 config_explicit=false
+debug_mode=false
 while [[ $# != 0 ]]; do
     case "$1" in
         --local) local_mode=true; shift ;;
+        --debug) debug_mode=true; shift ;;
         --config)
             [[ $# -ge 2 ]] || { printf '缺少模型配置文件。\n' >&2; exit 1; }
             config_path="$2"; config_explicit=true; shift 2 ;;
         --load)
             [[ $# -ge 2 ]] || { printf '缺少存档目录。\n' >&2; exit 1; }
             load_directory="$2"; shift 2 ;;
-        *) printf '用法：bash scripts/play-solo.sh [--local | --config 配置文件] [--load 存档目录]\n' >&2; exit 1 ;;
+        *) printf '用法：bash scripts/play-solo.sh [--local | --config 配置文件] [--load 存档目录] [--debug]\n' >&2; exit 1 ;;
     esac
 done
 if [[ "$local_mode" == true ]]; then
@@ -43,6 +45,9 @@ else
         export "$key_env=$model_api_key"
     fi
     cli_args=(--config "$config_path")
+fi
+if [[ "$debug_mode" == true ]]; then
+    cli_args+=(--debug)
 fi
 
 cmake -S . -B build -DCOCTRPG_ENABLE_FTS5=ON

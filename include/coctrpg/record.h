@@ -30,6 +30,9 @@ public:
     std::string redact(std::string text) const;
     nlohmann::json sanitize(nlohmann::json value) const;
     bool healthy() const;
+    // 可选的实时事件副本，已脱敏；由消费线程取走，写日志线程不操作终端。
+    void capture_events(bool enabled);
+    std::vector<nlohmann::json> take_events();
 
     // 只在执行线程传播关联信息，不把日志内容送进模型上下文。
     class Scope {
@@ -55,6 +58,8 @@ private:
     std::ofstream events_;
     std::ofstream conversations_;
     std::vector<std::string> secrets_;
+    bool capture_events_ = false;
+    std::vector<nlohmann::json> captured_events_;
 };
 
 using Records = std::shared_ptr<Recorder>;

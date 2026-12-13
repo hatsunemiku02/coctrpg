@@ -9,6 +9,7 @@
 int main(int argc, char* argv[]) {
     try {
         bool local = false;
+        bool debug = false;
         std::filesystem::path config_path;
         std::vector<std::string> startup_commands;
         for (int index = 1; index < argc; ++index) {
@@ -19,6 +20,8 @@ int main(int argc, char* argv[]) {
             }
             if (argument == "--local") {
                 local = true;
+            } else if (argument == "--debug") {
+                debug = true;
             } else if (argument == "--config" && index + 1 < argc) {
                 config_path = argv[++index];
             } else if (argument == "--command" && index + 1 < argc) {
@@ -33,7 +36,7 @@ int main(int argc, char* argv[]) {
         if (config_path.empty()) {
             config_path = "config/qwen4.json";
         }
-        coctrpg::console::Console console(local, config_path);
+        coctrpg::console::Console console(local, config_path, debug);
         console.run(startup_commands);
         return 0;
     } catch (const std::exception& error) {
