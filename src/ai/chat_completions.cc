@@ -85,16 +85,22 @@ ModelReply reply(const Json& response, const char* reasoning_field) {
         throw std::runtime_error("模型响应缺少有效的 message。");
     }
     const auto& message = choice["message"];
+    ModelReply result;
+    if (response.contains("usage")) {
+        result.prompt_tokens = token_count(response["usage"], "prompt_tokens");
+        result.completion_tokens = token_count(response["usage"], "completion_tokens");
+    }
     if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) {
         const auto reason = choice["finish_reason"].get<std::string>();
         if (reason == "length") {
-            throw std::runtime_error("模型回复被长度上限截断，未保存 AI 回复。");
+            // 截断的工具参数可能不是合法 JSON；整批不解析、不执行、不公开。
+            result.truncated = true;
+            return result;
         }
         if (reason == "content_filter") {
             throw std::runtime_error("模型服务未提供本轮回复（content_filter）。");
         }
     }
-    ModelReply result;
     if (message.contains(reasoning_field) && !message[reasoning_field].is_null()) {
         if (!message[reasoning_field].is_string()) {
             throw std::runtime_error("模型思考内容必须是字符串。");
@@ -136,10 +142,6 @@ ModelReply reply(const Json& response, const char* reasoning_field) {
     if (result.tool_calls.empty() &&
         result.text.find_first_not_of(" \t\r\n") == std::string::npos) {
         throw std::runtime_error("模型返回了空回复。");
-    }
-    if (response.contains("usage")) {
-        result.prompt_tokens = token_count(response["usage"], "prompt_tokens");
-        result.completion_tokens = token_count(response["usage"], "completion_tokens");
     }
     return result;
 }

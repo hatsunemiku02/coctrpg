@@ -163,17 +163,20 @@ std::string record_statistics(const std::filesystem::path& path) {
             const auto valid_count = [](const Json& value) {
                 return value.is_number_integer() && value >= 0;
             };
-            if (!usage.is_object() || !usage.contains("prompt_tokens") ||
-                !usage.contains("completion_tokens") ||
-                !valid_count(usage["prompt_tokens"]) ||
-                !valid_count(usage["completion_tokens"])) {
+            const auto* input_field = usage.contains("prompt_tokens") ? "prompt_tokens" : "input_tokens";
+            const auto* output_field = usage.contains("completion_tokens") ? "completion_tokens" : "output_tokens";
+            if (!usage.is_object() || !usage.contains(input_field) ||
+                !usage.contains(output_field) ||
+                !valid_count(usage[input_field]) ||
+                !valid_count(usage[output_field])) {
                 ++unknown;
                 continue;
             }
-            const auto in = usage["prompt_tokens"].get<std::uint64_t>();
-            const auto out = usage["completion_tokens"].get<std::uint64_t>();
+            const auto in = usage[input_field].get<std::uint64_t>();
+            const auto out = usage[output_field].get<std::uint64_t>();
             std::uint64_t cache = 0;
-            const auto detail = usage.value("prompt_tokens_details", Json{});
+            const auto detail = usage.value(
+                usage.contains("prompt_tokens_details") ? "prompt_tokens_details" : "input_tokens_details", Json{});
             if (detail.is_object() && detail.contains("cached_tokens") &&
                 valid_count(detail["cached_tokens"])) {
                 cache = detail["cached_tokens"].get<std::uint64_t>();
@@ -181,7 +184,8 @@ std::string record_statistics(const std::filesystem::path& path) {
             input += in;
             output += out;
             cached += cache;
-            const auto output_detail = usage.value("completion_tokens_details", Json{});
+            const auto output_detail = usage.value(
+                usage.contains("completion_tokens_details") ? "completion_tokens_details" : "output_tokens_details", Json{});
             if (output_detail.is_object() && output_detail.contains("reasoning_tokens") &&
                 valid_count(output_detail["reasoning_tokens"])) {
                 reasoning += output_detail["reasoning_tokens"].get<std::uint64_t>();

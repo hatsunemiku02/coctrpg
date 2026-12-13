@@ -18,6 +18,7 @@ struct Message {
     std::vector<ToolCall> tool_calls{};
     std::string tool_call_id{};
     std::string reasoning{};
+    nlohmann::json response_items = nlohmann::json::array();
 };
 
 void to_json(nlohmann::json& value, const Message& message);

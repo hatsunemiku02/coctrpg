@@ -9,7 +9,7 @@
 
 namespace coctrpg {
 
-enum class ModelBackend { ollama, openai };
+enum class ModelBackend { ollama, openai, openai_responses };
 
 struct ModelConfig {
     std::string base_url = "http://127.0.0.1:11434/v1";
@@ -59,6 +59,9 @@ struct ModelReply {
     std::vector<ToolResult> tool_results;
     // 模型内部协议内容，不作为公开聊天投递。
     std::string reasoning{};
+    bool truncated = false;
+    // Responses 的完整输出，包含加密思考和 phase；原样保存在对应群上下文。
+    nlohmann::json response_items = nlohmann::json::array();
 };
 
 }  // namespace coctrpg

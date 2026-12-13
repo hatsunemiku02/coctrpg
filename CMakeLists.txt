@@ -41,6 +41,7 @@ add_library(coctrpg_runtime STATIC
     src/ai/input_budget.cc
     src/ai/ollama_model_client.cc
     src/ai/openai_model_client.cc
+    src/ai/openai_responses_model_client.cc
     src/ai/response_scheduler.cc
     src/chat/chat.cc
     src/game/character_permissions.cc

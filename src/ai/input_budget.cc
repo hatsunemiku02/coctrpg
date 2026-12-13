@@ -1,6 +1,7 @@
 #include "ai/input_budget.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <utility>
 #include "state.h"
@@ -15,6 +16,7 @@ constexpr std::size_t kEntryOverhead = 64;
 std::string serialize(const Message& message) {
     Json entry{{"role", message.role}, {"content", message.content}};
     if (!message.reasoning.empty()) entry["reasoning"] = message.reasoning;
+    if (!message.response_items.empty()) entry["response_items"] = message.response_items;
     if (!message.tool_call_id.empty()) entry["tool_call_id"] = message.tool_call_id;
     for (const auto& call : message.tool_calls) {
         entry["tool_calls"].push_back(
@@ -66,17 +68,26 @@ std::size_t InputBudget::estimate(const std::vector<Message>& messages,
     if (!prompt_tokens_) return full;
 
     auto remaining = known_;
-    auto measured = add(static_cast<std::size_t>(std::min<std::uint64_t>(
-        *prompt_tokens_, std::numeric_limits<std::size_t>::max())), kRequestOverhead);
+    std::size_t known_cost = 0, retained_cost = 0, new_cost = 0;
+    for (const auto& entry : known_)
+        known_cost = add(known_cost, add(entry.size(), kEntryOverhead));
     for (const auto& entry : current) {
         const auto found = remaining.find(entry);
         if (found != remaining.end()) {
             remaining.erase(found);  // 相同消息出现多次时，不能重复复用同一份用量。
+            retained_cost = add(retained_cost, add(entry.size(), kEntryOverhead));
         } else {
-            measured = add(measured, add(entry.size(), kEntryOverhead));
+            new_cost = add(new_cost, add(entry.size(), kEntryOverhead));
         }
     }
-    // 不扣除被删除内容的未知 token 数；完整字节上界较小时仍可采用它。
+    // 用上次实际用量按保留内容的比例估算；删除内容不能继续占用整份预算。
+    // 新内容仍按字节上界预留，下一次真实响应会重新校准。
+    const auto retained_tokens = known_cost == 0 ? 0.0L :
+        std::ceil(static_cast<long double>(*prompt_tokens_) * retained_cost / known_cost);
+    const auto maximum = std::numeric_limits<std::size_t>::max();
+    auto measured = add(kRequestOverhead, retained_tokens >= static_cast<long double>(maximum)
+                                             ? maximum : static_cast<std::size_t>(retained_tokens));
+    measured = add(measured, new_cost);
     return std::min(full, measured);
 }
 

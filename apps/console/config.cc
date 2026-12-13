@@ -97,8 +97,9 @@ GameConfig load_config(const std::filesystem::path& path) {
     const auto backend = model.contains("backend") ? string_field(model, "backend") : "openai";
     if (backend == "ollama") {
         config.model.backend = ModelBackend::ollama;
-    } else if (backend == "openai") {
-        config.model.backend = ModelBackend::openai;
+    } else if (backend == "openai" || backend == "openai_responses") {
+        config.model.backend = backend == "openai" ? ModelBackend::openai
+                                                 : ModelBackend::openai_responses;
         config.model.timeout_seconds = 60;
         config.context_window_tokens = 65536;
         config.max_output_tokens = 2048;
@@ -116,7 +117,7 @@ GameConfig load_config(const std::filesystem::path& path) {
                                      " 未设置，请先设置模型 API 密钥。");
         }
         config.model.api_key = key;
-    } else if (config.model.backend == ModelBackend::openai) {
+    } else if (config.model.backend != ModelBackend::ollama) {
         throw std::runtime_error("云端模型须配置 api_key_env。");
     }
     if (model.contains("reasoning_effort")) {

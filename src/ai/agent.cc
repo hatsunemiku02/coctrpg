@@ -176,11 +176,13 @@ int pending_requests() {
 struct Agent::Turn {
     std::uint64_t anchor = 0;
     std::string extra_prompt;
-    // 完整保留当前轮次的工具协议，不参与历史压缩。
+    // 未执行完的工具组不能压缩；已完成的组可以和历史一起交给模型压缩。
     std::vector<Message> protocol;
     std::vector<ToolCall> calls;
     std::size_t next_call = 0;
     int requests = 0;
+    int output_tokens = 0;
+    int truncated_retries = 0;
     int tool_count = 0;
     bool has_usage = false;
     bool finished = false;
@@ -292,6 +294,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         session.turn = std::make_unique<Turn>();
         session.turn->anchor = session.cursor;
         session.turn->extra_prompt = extra_prompt;
+        session.turn->output_tokens = config_.max_output_tokens;
         record(records_, "turn_started", {{"actor", participant_id_}, {"group", group_id},
                {"turn", session.turn->anchor}, {"extra_prompt", extra_prompt}});
     }
@@ -306,17 +309,26 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             return std::nullopt;
         auto reply = turn.compacting.get();
         turn.account(reply.usage);
-        const std::vector<Message> original(
-            session.history.begin(), session.history.begin() + turn.compact_count);
+        const auto history_count = std::min(turn.compact_count, session.history.size());
+        const auto protocol_count = turn.compact_count - history_count;
+        std::vector<Message> original(
+            session.history.begin(), session.history.begin() + history_count);
+        original.insert(original.end(), turn.protocol.begin(),
+                        turn.protocol.begin() + protocol_count);
         if (reply.messages.empty() || input_cost(reply.messages) >= input_cost(original))
-            throw std::runtime_error("Ollama 未能缩小上下文，原上下文保留。");
+            throw std::runtime_error("模型未能缩小上下文，原上下文保留。");
         reply.messages.insert(reply.messages.end(),
-            session.history.begin() + turn.compact_count, session.history.end());
-        validate_messages(reply.messages);
+            session.history.begin() + history_count, session.history.end());
+        auto combined = reply.messages;
+        combined.insert(combined.end(), turn.protocol.begin() + protocol_count,
+                        turn.protocol.end());
+        validate_messages(combined);
         session.history.swap(reply.messages);
-        session.budget = InputBudget{};
+        turn.protocol.erase(turn.protocol.begin(), turn.protocol.begin() + protocol_count);
+        // 保留最近一次实际用量；预算估算会按剩余内容比例扣除被替换的部分。
         record(records_, "context_compacted", {{"messages", session.history},
-               {"replaced_messages", turn.compact_count}, {"cursor", session.cursor}});
+               {"replaced_messages", turn.compact_count},
+               {"replaced_turn_messages", protocol_count}, {"cursor", session.cursor}});
         turn.compact_count = 0;
     }
 
@@ -329,8 +341,23 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         auto reply = turn.pending.get();
         turn.account(reply);
         session.budget.received(reply.prompt_tokens);
+        if (reply.truncated) {
+            const auto next_output = std::min(
+                turn.output_tokens * 2,
+                std::max(config_.max_output_tokens, config_.context_window_tokens / 2));
+            record(records_, "response_truncated",
+                   {{"output_tokens_limit", turn.output_tokens},
+                    {"retry", turn.truncated_retries + 1},
+                    {"next_output_tokens_limit", next_output}});
+            if (turn.truncated_retries >= 2 || next_output <= turn.output_tokens)
+                throw std::runtime_error("模型回复连续被截断，自动恢复已停止；已执行工具和原上下文保留。");
+            ++turn.truncated_retries;
+            turn.output_tokens = next_output;
+            return std::nullopt;
+        }
         if (reply.tool_calls.empty()) {
-            turn.protocol.push_back({"assistant", reply.text, {}, {}, std::move(reply.reasoning)});
+            turn.protocol.push_back({"assistant", reply.text, {}, {}, std::move(reply.reasoning),
+                                     std::move(reply.response_items)});
             turn.result.text = std::move(reply.text);
             turn.finished = true;
         } else {
@@ -348,7 +375,8 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
                 turn.result.text = std::move(finish.first);
                 turn.result.wait = std::move(finish.second);
                 turn.protocol.push_back(
-                    {"assistant", reply.text, reply.tool_calls, {}, std::move(reply.reasoning)});
+                    {"assistant", reply.text, reply.tool_calls, {}, std::move(reply.reasoning),
+                     std::move(reply.response_items)});
                 turn.protocol.push_back({"tool",
                     Json{{"text", turn.result.text}, {"wait", *turn.result.wait}}.dump(),
                     {}, terminal->id});
@@ -371,7 +399,8 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
                 }
                 turn.tool_count += static_cast<int>(reply.tool_calls.size());
                 turn.protocol.push_back(
-                    {"assistant", reply.text, reply.tool_calls, {}, std::move(reply.reasoning)});
+                    {"assistant", reply.text, reply.tool_calls, {}, std::move(reply.reasoning),
+                     std::move(reply.response_items)});
                 turn.calls = std::move(reply.tool_calls);
                 turn.next_call = 0;
             }
@@ -444,24 +473,23 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
     messages.insert(messages.end(), session.history.begin(), session.history.end());
     messages.insert(messages.end(), turn.protocol.begin(), turn.protocol.end());
     const auto budget = static_cast<std::size_t>(
-        config_.context_window_tokens - config_.max_output_tokens);
+        config_.context_window_tokens - turn.output_tokens);
     if (session.budget.estimate(messages, definitions) > budget) {
-        auto fixed = base;
-        fixed.insert(fixed.end(), turn.protocol.begin(), turn.protocol.end());
-        const auto fixed_tokens = session.budget.estimate(fixed, definitions);
+        const auto fixed_tokens = session.budget.estimate(base, definitions);
         if (fixed_tokens > budget) {
             record(records_, "context_budget_exceeded",
                    {{"estimated_input_tokens", fixed_tokens}, {"input_tokens_limit", budget}});
-            throw std::runtime_error("固定资料或当前工具协议超过上下文预算（估算 " +
+            throw std::runtime_error("固定资料超过上下文预算（估算 " +
                                      std::to_string(fixed_tokens) + "，可用 " +
                                      std::to_string(budget) + "），请调整资料或预算。");
         }
         // 只在完整工具组之间切分，优先保留最近消息；超限时缩到最后一组。
-        const auto& history = session.history;
+        auto history = session.history;
+        history.insert(history.end(), turn.protocol.begin(), turn.protocol.end());
         const auto desired = history.size() -
             std::min(history.size(), static_cast<std::size_t>(config_.recent_messages));
         auto tail_cost = [&](std::size_t start) {
-            auto tail = fixed;
+            auto tail = base;
             tail.insert(tail.end(), history.begin() + start, history.end());
             return session.budget.estimate(tail, definitions);
         };
@@ -470,7 +498,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         for (std::size_t i = 0; i < history.size(); ++i) {
             pending += history[i].tool_calls.size();
             if (history[i].role == "tool") --pending;
-            if (pending == 0 && i + 1 < history.size()) boundaries.push_back(i + 1);
+            if (pending == 0) boundaries.push_back(i + 1);
         }
         std::size_t target = 0;
         for (const auto end : boundaries) {
@@ -483,7 +511,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             }
         }
         if (target == 0 || tail_cost(target) > budget)
-            throw std::runtime_error("单条消息或当前轮次超过上下文预算，无法继续压缩。");
+            throw std::runtime_error("完整工具组无法放入上下文预算，原上下文保留。");
         // Ollama 会把每条消息包装成带引用的资料，并附上摘要提示和工具定义。
         // 额外预留这些开销；过长历史分批提交，禁止在服务端溢出后删旧资料。
         std::size_t cost = 2048 + input_cost({}, definitions);
@@ -504,6 +532,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         turn.compacting = compact(client_, std::move(prefix), std::move(definitions),
             {{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor},
              {"purpose", "compaction"}, {"attempt", turn.requests + 1},
+             {"max_output_tokens", config_.summary_tokens},
              {"input_tokens_limit", compact_budget}});
         ++turn.requests;
         return std::nullopt;
@@ -514,7 +543,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
     const auto estimated_input = session.budget.estimate(messages, definitions);
     session.budget.sent(messages, definitions);
     turn.pending = send(client_, std::move(messages), std::move(definitions),
-                        config_.max_output_tokens,
+                        turn.output_tokens,
                         {{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor},
                          {"purpose", "response"},
                          {"attempt", turn.requests + 1},

@@ -2,6 +2,7 @@
 
 #include "ai/ollama_model_client.h"
 #include "ai/openai_model_client.h"
+#include "ai/openai_responses_model_client.h"
 
 #include <stdexcept>
 #include <utility>
@@ -14,6 +15,8 @@ std::shared_ptr<ModelClient> ModelClient::create(ModelConfig config, Records rec
         return std::make_shared<OllamaModelClient>(std::move(config), std::move(records));
     case ModelBackend::openai:
         return std::make_shared<OpenAIModelClient>(std::move(config), std::move(records));
+    case ModelBackend::openai_responses:
+        return std::make_shared<OpenAIResponsesModelClient>(std::move(config), std::move(records));
     }
     throw std::invalid_argument("未知模型后端。");
 }

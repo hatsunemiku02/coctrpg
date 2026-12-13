@@ -90,6 +90,7 @@ std::string redact_key(std::string text, const std::string& key) {
 void to_json(Json& value, const Message& message) {
     value = {{"role", message.role}, {"content", message.content},
              {"tool_call_id", message.tool_call_id}, {"reasoning", message.reasoning},
+             {"response_items", message.response_items},
              {"tool_calls", Json::array()}};
     for (const auto& call : message.tool_calls)
         value["tool_calls"].push_back(
@@ -100,6 +101,9 @@ void from_json(const Json& value, Message& message) {
     message = {value.at("role").get<std::string>(), value.at("content").get<std::string>()};
     message.tool_call_id = value.at("tool_call_id").get<std::string>();
     message.reasoning = value.at("reasoning").get<std::string>();
+    message.response_items = value.value("response_items", Json::array());
+    if (!message.response_items.is_array())
+        throw std::invalid_argument("AI 历史的 Responses 项目必须是数组。");
     if (!value.at("tool_calls").is_array())
         throw std::invalid_argument("AI 历史的工具调用必须是数组。");
     for (const auto& call : value.at("tool_calls"))
