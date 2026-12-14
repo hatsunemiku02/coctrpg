@@ -235,7 +235,7 @@ void ResponseScheduler::request(const std::string& actor,
     auto& agent = impl_->participants.agent(participant_id);
     if (limit_action) {
         if (entry.running || entry.forced)
-            throw std::runtime_error("AI 正在回应，请等待请求次数耗尽后再选择处理方式。");
+            throw std::runtime_error("AI 正在回应，请等待次数限制暂停后再选择处理方式。");
         agent.resolve_request_limit(group, *limit_action);
     } else if (agent.request_limit_reached(group)) {
         throw std::runtime_error("AI 正在等待管理员决定；请用 /continue 继续，或 /finish 直接输出结果。");
@@ -385,7 +385,10 @@ nlohmann::json ResponseScheduler::save_state() const {
     for (const auto& item : impl_->accessible()) {
         const auto found = impl_->entries.find(item.first);
         auto entry = found == impl_->entries.end() ? impl_->make_entry(item.second) : found->second;
-        state::require(!entry.running && !entry.unfinished && !entry.pending && !entry.forced,
+        const auto paused = entry.unfinished && entry.failed &&
+            impl_->participants.agent(item.first.first).request_limit_reached(item.first.second);
+        state::require(!entry.running && (!entry.unfinished || paused) &&
+                       !entry.pending && !entry.forced,
                        "AI 有未完成或排队的轮次，不能保存完整存档。");
         const auto history = impl_->chat.messages(item.first.first, item.first.second);
         if (found != impl_->entries.end() && entry.version == item.second.history_version) {
@@ -397,7 +400,8 @@ nlohmann::json ResponseScheduler::save_state() const {
         entry.seen = history.empty() ? 0 : history.back().id;
         entries.push_back({{"actor", item.first.first}, {"group", item.first.second},
                            {"version", item.second.history_version}, {"seen", entry.seen},
-                           {"consumed", std::min(entry.consumed, entry.seen)}, {"wait", entry.wait}});
+                           {"consumed", std::min(entry.consumed, entry.seen)}, {"wait", entry.wait},
+                           {"unfinished", paused}});
     }
     return {{"watched", watched}, {"entries", entries}};
 }
@@ -415,6 +419,11 @@ void ResponseScheduler::restore_state(const nlohmann::json& value) {
         entry.seen = state::integer(item.at("seen"));
         entry.consumed = state::integer(item.at("consumed"));
         entry.wait = item.at("wait").get<WaitCondition>();
+        entry.unfinished = item.value("unfinished", false);
+        state::require(entry.unfinished ==
+                       impl_->participants.agent(key.first).request_limit_reached(key.second),
+                       "暂停轮次与 AI 调度状态不一致。");
+        entry.failed = entry.unfinished;
         const auto history = impl_->chat.messages(key.first, key.second);
         state::require(entry.version == accessible.at(key).history_version &&
             entry.seen == (history.empty() ? 0 : history.back().id) &&

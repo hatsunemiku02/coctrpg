@@ -231,6 +231,91 @@ struct Agent::Turn {
             add_tokens(result.completion_tokens, reply.completion_tokens);
         }
     }
+
+    Json save_state() const {
+        state::require(request_limit_reached && !pending.valid() && !compacting.valid() &&
+                       !finished && !waiting_for_tool,
+                       "AI 正在执行，请等待暂停后再保存完整存档。");
+        Json results = Json::array();
+        for (const auto& item : result.tool_results)
+            results.push_back({{"call", {{"id", item.call.id}, {"name", item.call.name},
+                                        {"arguments", item.call.arguments}}},
+                               {"result", item.result}});
+        Json saved_calls = Json::array();
+        for (const auto& call : calls)
+            saved_calls.push_back({{"id", call.id}, {"name", call.name},
+                                   {"arguments", call.arguments}});
+        return {{"anchor", anchor}, {"extra_prompt", extra_prompt}, {"protocol", protocol},
+                {"calls", saved_calls}, {"next_call", next_call}, {"requests", requests},
+                {"output_tokens", output_tokens}, {"truncated_retries", truncated_retries},
+                {"tool_count", tool_count}, {"has_usage", has_usage},
+                {"compact_attempts", compact_attempts}, {"compact_done", compact_done},
+                {"compact_min_count", compact_min_count}, {"compact_error", compact_error},
+                {"final_response", final_response},
+                {"result", {{"text", result.text}, {"elapsed_ms", result.elapsed.count()},
+                            {"prompt_tokens", result.prompt_tokens ? Json(*result.prompt_tokens) : Json{}},
+                            {"completion_tokens", result.completion_tokens ? Json(*result.completion_tokens) : Json{}},
+                            {"tool_results", results}}}};
+    }
+
+    void restore_state(const Json& value, const std::vector<Message>& history) {
+        anchor = state::integer(value.at("anchor"));
+        extra_prompt = value.at("extra_prompt").get<std::string>();
+        protocol = value.at("protocol").get<std::vector<Message>>();
+        state::require(value.at("calls").is_array());
+        for (const auto& call : value.at("calls"))
+            calls.push_back({call.at("id").get<std::string>(), call.at("name").get<std::string>(),
+                             call.at("arguments").get<std::string>()});
+        next_call = state::integer(value.at("next_call"));
+        const auto count = [&](const char* key, int maximum) {
+            const auto number = state::integer(value.at(key));
+            state::require(number <= static_cast<std::uint64_t>(maximum));
+            return static_cast<int>(number);
+        };
+        requests = count("requests", 32);
+        output_tokens = count("output_tokens", 2000000);
+        truncated_retries = count("truncated_retries", 2);
+        tool_count = count("tool_count", 64);
+        state::require(next_call <= calls.size() && output_tokens > 0);
+        has_usage = value.at("has_usage").get<bool>();
+        compact_attempts = count("compact_attempts", 2);
+        compact_done = value.at("compact_done").get<bool>();
+        compact_min_count = state::integer(value.at("compact_min_count"));
+        compact_error = value.at("compact_error").get<std::string>();
+        final_response = value.at("final_response").get<bool>();
+        const auto& saved_result = value.at("result");
+        result.text = saved_result.at("text").get<std::string>();
+        result.elapsed = std::chrono::milliseconds(state::integer(saved_result.at("elapsed_ms")));
+        if (!saved_result.at("prompt_tokens").is_null())
+            result.prompt_tokens = state::integer(saved_result.at("prompt_tokens"));
+        if (!saved_result.at("completion_tokens").is_null())
+            result.completion_tokens = state::integer(saved_result.at("completion_tokens"));
+        state::require(saved_result.at("tool_results").is_array());
+        for (const auto& item : saved_result.at("tool_results")) {
+            const auto& call = item.at("call");
+            result.tool_results.push_back(
+                {{call.at("id").get<std::string>(), call.at("name").get<std::string>(),
+                  call.at("arguments").get<std::string>()}, item.at("result").get<std::string>()});
+        }
+        auto complete = history;
+        complete.insert(complete.end(), protocol.begin(), protocol.end());
+        if (next_call < calls.size()) {
+            const auto last = std::find_if(protocol.rbegin(), protocol.rend(),
+                [](const Message& message) { return message.role == "assistant"; });
+            state::require(last != protocol.rend() && last->tool_calls.size() == calls.size(),
+                           "暂停轮次缺少待执行工具协议。");
+            for (std::size_t i = 0; i < calls.size(); ++i)
+                state::require(last->tool_calls[i].id == calls[i].id &&
+                               last->tool_calls[i].name == calls[i].name &&
+                               last->tool_calls[i].arguments == calls[i].arguments,
+                               "暂停轮次的待执行工具与模型协议不一致。");
+            // 只为校验补齐占位结果，不保存、不执行，也不发给模型。
+            for (std::size_t i = next_call; i < calls.size(); ++i)
+                complete.push_back({"tool", "", {}, calls[i].id});
+        }
+        validate_messages(complete);
+        request_limit_reached = true;
+    }
 };
 
 struct Agent::Session {
@@ -302,18 +387,34 @@ bool Agent::request_limit_reached(GroupId group) const {
 
 void Agent::resolve_request_limit(GroupId group, RequestLimitAction action) const {
     if (!request_limit_reached(group))
-        throw std::runtime_error("当前 AI 没有等待处理的请求次数上限。");
+        throw std::runtime_error("当前 AI 没有等待管理员处理的次数限制。");
     auto& turn = *sessions_.at(group)->turn;
     if (action != RequestLimitAction::continue_response &&
         action != RequestLimitAction::finish_response)
-        throw std::invalid_argument("请求次数上限处理方式无效。");
+        throw std::invalid_argument("次数限制处理方式无效。");
     const auto previous_requests = turn.requests;
-    if (action == RequestLimitAction::continue_response) turn.requests = 0;
+    const auto previous_tool_count = turn.tool_count;
     if (action == RequestLimitAction::continue_response) {
+        turn.requests = 0;
+        turn.tool_count = 0;
         turn.compact_attempts = 0;
         turn.compact_done = false;
         turn.compact_min_count = 0;
         turn.compact_error.clear();
+    } else {
+        // 收束时补齐尚未执行的工具结果，避免把悬空工具协议发给模型。
+        // 这些是明确跳过的请求，不能算作真实执行或再次掷骰。
+        while (turn.next_call < turn.calls.size()) {
+            const auto& call = turn.calls[turn.next_call];
+            const auto result = Json{{"ok", false}, {"skipped", true},
+                {"error", "管理员选择直接输出本轮结果，此工具未执行。"}}.dump();
+            turn.protocol.push_back({"tool", result, {}, call.id});
+            record(records_, "tool_skipped", {{"actor", participant_id_}, {"group", group},
+                {"turn", turn.anchor}, {"id", call.id}, {"name", call.name},
+                {"arguments", call.arguments}, {"result", result}});
+            ++turn.next_call;
+        }
+        turn.waiting_for_tool = false;
     }
     turn.final_response = action == RequestLimitAction::finish_response;
     turn.request_limit_reached = false;
@@ -321,7 +422,9 @@ void Agent::resolve_request_limit(GroupId group, RequestLimitAction action) cons
            {{"actor", participant_id_}, {"group", group}, {"turn", turn.anchor},
             {"action", turn.final_response ? "finish" : "continue"},
             {"previous_requests", previous_requests}, {"requests", turn.requests},
-            {"tool_count", turn.tool_count}});
+            {"previous_tool_count", previous_tool_count}, {"tool_count", turn.tool_count},
+            {"completed_tools", turn.result.tool_results.size()},
+            {"pending_tools", turn.calls.size() - turn.next_call}});
 }
 
 std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
@@ -360,6 +463,18 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
     auto& turn = *session.turn;
     Recorder::Scope scope({{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor},
                            {"activity_id", turn.activity_id}});
+    if (turn.request_limit_reached)
+        throw std::runtime_error("AI 已暂停，等待管理员 /continue 继续或 /finish 直接输出结果。");
+    const auto pause_tools = [&] {
+        turn.request_limit_reached = true;
+        record(records_, "tool_limit_reached", {
+            {"tool_count", turn.tool_count}, {"tool_limit", config_.max_tool_calls},
+            {"completed_tools", turn.result.tool_results.size()},
+            {"pending_tools", turn.calls.size() - turn.next_call}});
+        record(records_, "response_activity", {{"phase", "waiting_limit"}});
+        throw std::runtime_error(
+            "本轮工具调用达到上限，待执行工具已保留；请管理员 /continue 继续，或 /finish 直接输出已有结果。");
+    };
     auto definitions = std::vector<ToolDefinition>{};
     if (!turn.final_response) {
         if (tools_) definitions = tools_->definitions();
@@ -395,6 +510,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         }
         if (turn.final_response && !reply.tool_calls.empty())
             throw std::runtime_error("本轮已要求直接输出结果，模型仍请求工具；未执行，可用 /reply 重试收束。");
+        bool tool_batch_paused = false;
         if (reply.tool_calls.empty()) {
             turn.protocol.push_back({"assistant", reply.text, {}, {}, std::move(reply.reasoning),
                                      std::move(reply.response_items)});
@@ -428,11 +544,8 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
                     throw;
                 }
             } else {
-                if (reply.tool_calls.size() >
-                    static_cast<std::size_t>(config_.max_tool_calls - turn.tool_count)) {
-                    throw std::runtime_error("本轮工具调用达到上限，本批未执行；/reset 后可开启新轮次。");
-                }
-                turn.tool_count += static_cast<int>(reply.tool_calls.size());
+                tool_batch_paused = reply.tool_calls.size() >
+                    static_cast<std::size_t>(config_.max_tool_calls - turn.tool_count);
                 turn.protocol.push_back(
                     {"assistant", reply.text, reply.tool_calls, {}, std::move(reply.reasoning),
                      std::move(reply.response_items)});
@@ -444,8 +557,10 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             if (!turn.result.text.empty()) turn.result.text += "\n\n";
             turn.result.text += reply.text;
         }
+        if (tool_batch_paused) pause_tools();
     }
     while (turn.next_call < turn.calls.size()) {
+        if (turn.tool_count >= config_.max_tool_calls) pause_tools();
         if (!tools_) {
             throw std::runtime_error("当前 AI 尚未接入工具。");
         }
@@ -463,6 +578,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         turn.waiting_for_tool = false;
         turn.protocol.push_back({"tool", *result, {}, call.id});
         turn.result.tool_results.push_back({call, *result});
+        ++turn.tool_count;
         ++turn.next_call;
     }
     if (turn.finished) {
@@ -754,7 +870,12 @@ nlohmann::json Agent::save_state(const Chat& chat) const {
             group.members.end()) continue;
         visible.insert(group.id);
         auto& session = sessions_[group.id];
-        if (session) state::require(!session->turn, "AI 有未完成轮次，不能保存完整存档。");
+        if (session && session->turn) {
+            state::require(session->history_version == group.history_version,
+                           "暂停轮次的聊天历史已改变，请先处理原轮次。");
+            session->turn->save_state();
+            continue;
+        }
         if (!session || session->history_version != group.history_version) {
             session = std::make_unique<Session>();
             session->history_version = group.history_version;
@@ -762,11 +883,12 @@ nlohmann::json Agent::save_state(const Chat& chat) const {
         session->sync(chat, participant_id_, group.id);
     }
     for (const auto& item : sessions_) {
-        state::require(!item.second->turn, "AI 有未完成轮次，不能保存完整存档。");
         if (!visible.count(item.first)) continue;
         sessions.push_back({{"group", item.first}, {"version", item.second->history_version},
                            {"cursor", item.second->cursor}, {"history", item.second->history},
                            {"budget", item.second->budget.save_state()}});
+        if (item.second->turn)
+            sessions.back()["paused_turn"] = item.second->turn->save_state();
     }
     return {{"actor", participant_id_}, {"identity", client_->identity()},
             {"config", configuration(config_)}, {"sessions", sessions}};
@@ -818,7 +940,14 @@ void Agent::restore_state(const Json& value, const Chat& chat) {
              std::any_of(history.begin(), history.end(), [&](const auto& m) {
                  return m.id == session->cursor;
              })));
-        session->sync(chat, participant_id_, group);
+        if (item.contains("paused_turn")) {
+            session->turn = std::make_unique<Turn>();
+            session->turn->restore_state(item.at("paused_turn"), session->history);
+            state::require(session->turn->anchor == session->cursor,
+                           "暂停轮次与已保存上下文的消息位置不一致。");
+        } else {
+            session->sync(chat, participant_id_, group);
+        }
         state::require(restored.emplace(group, std::move(session)).second);
     }
     for (const auto& item : sessions_)

@@ -320,7 +320,7 @@ void Console::print_help() {
         << "/history                        读取当前群历史\n"
         << "/start                          管理员请 AI KP 导入角色并开始主持\n"
         << "/reply [AI的ID] [case名称]      请求 AI 回应，指定 case 仅管理员可用\n"
-        << "/continue [AI的ID]              解除请求或压缩暂停，继续原轮次（管理员）\n"
+        << "/continue [AI的ID]              解除请求、工具或压缩暂停，继续原轮次（管理员）\n"
         << "/finish [AI的ID]                暂停后直接输出已有结果，禁用工具（管理员）\n"
         << "/wait                           等待已积累和排队的 AI 回复完成\n"
         << "/debug [on|off]                 查看/切换本机调试输出（管理员）\n"
@@ -354,7 +354,7 @@ void Console::print_help() {
         << "case 只用于本轮，失败重试沿用原提示，成功后普通聊天不再加载。\n"
         << "普通文字由调度器积累；AI 决定等谁发言，收齐并安静后再回应。\n"
         << "@AI的ID 或 /reply 强制触发；请求排队，等待模型时仍可输入。\n"
-        << "请求次数耗尽后暂停，等待管理员 /continue 或 /finish；聊天和已执行结果保留。\n"
+        << "请求或工具次数耗尽后暂停，等待管理员 /continue 或 /finish；聊天和已执行结果保留。\n"
         << "/wait 可用于脚本同步观察；/quit 立即退出并丢弃未完成回复。\n"
         << "/roll 和 /card 作为聊天消息发送，机器人以发起者权限执行并回复。\n"
         << "主群默认有工具机器人 tools；其他群可用 /invite tools 邀请。\n"
@@ -491,7 +491,11 @@ void Console::save(const std::filesystem::path& directory) {
     }
     std::filesystem::create_directories(directory / "characters");
     const auto& kp = game_->chat.participant(game_->kp_id());
-    if (kp.type == ParticipantType::ai) {
+    const auto paused = kp.type == ParticipantType::ai &&
+        game_->participants.agent(kp.id).request_limit_reached(group_);
+    if (paused) {
+        std::cout << "保存当前暂停轮次、已执行结果和待执行工具；加载后可用 /continue 续接。\n";
+    } else if (kp.type == ParticipantType::ai) {
         game_->chat.require_access(actor_, ChatOperation::write, group_);
         game_->chat.require_access(kp.id, ChatOperation::read, group_);
         game_->chat.require_access(kp.id, ChatOperation::write, group_);
@@ -595,6 +599,11 @@ void Console::load(const std::filesystem::path& directory) {
                   << config.at("context_window_tokens") << "，输出 "
                   << config.at("max_output_tokens") << "，摘要 "
                   << config.at("summary_tokens") << " token。\n";
+        for (const auto& session : agent.at("sessions")) {
+            if (session.contains("paused_turn"))
+                std::cout << "AI " << item.key() << " 的群 " << session.at("group")
+                          << " 暂停轮次已恢复；请用 /continue 续接，或 /finish 收束。\n";
+        }
     }
 }
 
@@ -689,6 +698,7 @@ void Console::observe_activity(const nlohmann::json& entry) {
         else if (phase == "compaction_reading") text = "正在读取待压缩历史";
         else if (phase == "compaction_validation") text = "正在校验历史摘要";
         else if (phase == "waiting_admin") text = "压缩暂停，等待管理员";
+        else if (phase == "waiting_limit") text = "达到本轮次数限制，等待管理员";
         else if (phase == "waiting_for_tool")
             text = std::find(tools.begin(), tools.end(), "read_scenario") != tools.end()
                 ? "等待管理员审批剧本检索" : "等待管理员审批工具请求";
@@ -767,13 +777,13 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
         }
         if (event.request_limit_reached) {
             errors << "AI 已暂停（群 " << event.group << "，" << event.participant_id
-                   << "）：达到请求或上下文压缩限制，聊天与已执行结果保留。\n";
+                   << "）：达到请求、工具或上下文压缩限制，聊天与已执行结果保留。\n";
             if (!event.error.empty()) errors << event.error << "\n";
             if (actor_ == game_->admin_id()) {
                 if (group_ != event.group)
                     errors << "先用 /use " << event.group << " 切换到暂停的群。\n";
                 errors << "请管理员选择：/continue " << event.participant_id
-                       << " 重置请求与压缩计数并继续；/finish " << event.participant_id
+                       << " 重置请求、工具与压缩计数并继续；/finish " << event.participant_id
                        << " 在输入预算内直接输出已有结果，不再调用工具。\n";
             } else {
                 errors << "等待管理员选择继续或直接输出结果。\n";
@@ -1038,7 +1048,7 @@ bool Console::command(const std::vector<std::string>& args) {
         game_->responses.request(actor_, id, group_, {},
             cmd == "/continue" ? RequestLimitAction::continue_response
                                : RequestLimitAction::finish_response);
-        std::cout << (cmd == "/continue" ? "请求计数已归零，继续原轮次。\n"
+        std::cout << (cmd == "/continue" ? "请求、工具与压缩计数已归零，继续原轮次。\n"
                                         : "正在依据已有结果直接输出本轮回复。\n");
     } else if (cmd == "/reset") {
         require_size(args, 1, 1);
