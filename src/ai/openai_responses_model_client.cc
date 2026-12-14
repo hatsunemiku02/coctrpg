@@ -27,6 +27,12 @@ void usage(const Json& response, ModelReply& result) {
     };
     result.prompt_tokens = count("input_tokens");
     result.completion_tokens = count("output_tokens");
+    if (value.contains("output_tokens_details") && value["output_tokens_details"].is_object()) {
+        const auto& details = value["output_tokens_details"];
+        if (details.contains("reasoning_tokens") && details["reasoning_tokens"].is_number_integer() &&
+            details["reasoning_tokens"] >= 0)
+            result.reasoning_tokens = details["reasoning_tokens"].get<std::uint64_t>();
+    }
 }
 
 // 加密项与 phase 属于模型协议，不能改写成普通文字。
@@ -68,6 +74,8 @@ OpenAIResponsesModelClient::OpenAIResponsesModelClient(ModelConfig config, Recor
     : ModelClient(std::move(config), std::move(records)) {
     if (config_.api_key.find_first_not_of(" \t\r\n") == std::string::npos)
         throw std::invalid_argument("OpenAI API 密钥不能为空。");
+    if (config_.thinking_budget && *config_.thinking_budget >= 0)
+        throw std::invalid_argument("Responses 后端不支持独立思考长度上限，请设置 thinking_budget=-1 或使用思考档位。");
 }
 
 std::string OpenAIResponsesModelClient::request_url() const {
@@ -82,7 +90,8 @@ Json OpenAIResponsesModelClient::make_request(
                   {"include", Json::array({"reasoning.encrypted_content"})}};
     if (max_output_tokens > 0) document["max_output_tokens"] = max_output_tokens;
     if (!config_.reasoning_effort.empty())
-        document["reasoning"] = {{"effort", config_.reasoning_effort}};
+        document["reasoning"] = {{"effort", config_.reasoning_effort == "off"
+            ? "none" : config_.reasoning_effort}};
     if (!tools.empty()) {
         document["tools"] = Json::array();
         for (const auto& tool : tools)

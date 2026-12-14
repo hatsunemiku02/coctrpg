@@ -4,6 +4,7 @@
     "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
     "name": "qwen4-35b-a3b",
     "api_key_env": "DASHSCOPE_API_KEY",
+    "reasoning_effort": "high",
     "thinking_budget": 4096,
     "timeout_seconds": 180,
     "pricing": {

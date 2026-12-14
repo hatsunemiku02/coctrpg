@@ -29,6 +29,10 @@ public:
     // 保留当前轮次、提示与执行结果；继续时重置请求、工具与压缩计数。
     // 收束时跳过剩余工具并补齐协议，再禁用工具生成最终回复。
     void resolve_request_limit(GroupId group, RequestLimitAction action) const;
+    // 修改配置不改变正在执行或暂停的回合，下个新回合生效。
+    void set_reasoning_effort(const std::string& effort);
+    void set_thinking_budget(std::optional<int> budget);
+    nlohmann::json thinking_state(GroupId group) const;
     // 次数或压缩暂停可保存；恢复后等待管理员继续，不自动执行待处理工具。
     nlohmann::json save_state(const Chat& chat) const;
     void restore_state(const nlohmann::json& state, const Chat& chat);

@@ -4,7 +4,7 @@
     "base_url": "https://api.openai.com/v1",
     "name": "gpt-6.1-terra",
     "api_key_env": "OPENAI_API_KEY",
-    "reasoning_effort": "medium",
+    "reasoning_effort": "high",
     "timeout_seconds": 180,
     "pricing": {
       "currency": "USD",

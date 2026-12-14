@@ -97,8 +97,40 @@ GameConfig game_config(bool local, const std::filesystem::path& config_path,
                        Records records) {
     auto config = local ? GameConfig{} : load_config(config_path);
     config.records = std::move(records);
-    if (config.kp_agent) std::cout << "模型：" << config.kp_agent->model.name << "\n";
+    if (config.kp_agent) {
+        const auto& model = config.kp_agent->model;
+        std::cout << "模型：" << model.name << "；思考档位：" << model.reasoning_effort
+                  << "；回合思考上限：";
+        if (model.thinking_budget && *model.thinking_budget > 0)
+            std::cout << *model.thinking_budget << " token";
+        else std::cout << "不设上限";
+        std::cout << "（/thinking 查看或修改）\n";
+    }
     return config;
+}
+
+void print_thinking(const std::string& id, const nlohmann::json& settings) {
+    const auto print = [](const nlohmann::json& value) {
+        std::cout << "档位 " << value.at("reasoning_effort").get<std::string>() << "，上限 ";
+        const auto& limit = value.at("thinking_budget");
+        if (limit.is_number_integer() && limit > 0) std::cout << limit << " token/回合";
+        else std::cout << "不设上限";
+    };
+    std::cout << id << " 的思考设置：";
+    print(settings);
+    std::cout << "\n";
+    const auto& active = settings.at("active_turn");
+    if (!active.is_null()) {
+        std::cout << "当前回合：";
+        print(active);
+        std::cout << "，已扣减 " << active.at("used_tokens") << " token";
+        if (active.value("reserved_tokens", 0) > 0)
+            std::cout << "（含本次请求预留 " << active.at("reserved_tokens") << "）";
+        if (active.at("estimated").get<bool>()) std::cout << "（保守估算）";
+        if (!active.at("remaining_tokens").is_null())
+            std::cout << "，剩余 " << active.at("remaining_tokens") << " token";
+        std::cout << "；修改的设置从下一回合生效。\n";
+    }
 }
 
 std::string read_file(const std::string& path) {
@@ -322,6 +354,10 @@ void Console::print_help() {
         << "/reply [AI的ID] [case名称]      请求 AI 回应，指定 case 仅管理员可用\n"
         << "/continue [AI的ID]              解除请求、工具或压缩暂停，继续原轮次（管理员）\n"
         << "/finish [AI的ID]                暂停后直接输出已有结果，禁用工具（管理员）\n"
+        << "/thinking [AI的ID]              查看思考档位与回合剩余预算，默认 KP\n"
+        << "/thinking low|high|xhigh|off [AI的ID]  设置思考档位，默认 high（管理员）\n"
+        << "/thinking budget 数量|unlimited [AI的ID]  设置整轮思考上限（管理员）\n"
+        << "  修改从下一回合生效；工具返回、重试和 /continue 不重置思考预算。\n"
         << "/wait                           等待已积累和排队的 AI 回复完成\n"
         << "/debug [on|off]                 查看/切换本机调试输出（管理员）\n"
         << "/approvals                      查看剧本扩大读取申请（管理员）\n"
@@ -1048,8 +1084,29 @@ bool Console::command(const std::vector<std::string>& args) {
         game_->responses.request(actor_, id, group_, {},
             cmd == "/continue" ? RequestLimitAction::continue_response
                                : RequestLimitAction::finish_response);
-        std::cout << (cmd == "/continue" ? "请求、工具与压缩计数已归零，继续原轮次。\n"
+        std::cout << (cmd == "/continue" ? "请求、工具与压缩计数已归零，继续原轮次；思考预算保留。\n"
                                         : "正在依据已有结果直接输出本轮回复。\n");
+    } else if (cmd == "/thinking") {
+        require_size(args, 1, 4);
+        const bool budget = args.size() >= 2 && args[1] == "budget";
+        const bool effort = args.size() >= 2 &&
+            (args[1] == "low" || args[1] == "medium" || args[1] == "high" ||
+             args[1] == "xhigh" || args[1] == "off" || args[1] == "none");
+        require_size(args, budget ? 3 : 1, budget ? 4 : effort ? 3 : 2);
+        if ((budget || effort) && actor_ != game_->admin_id())
+            throw std::runtime_error("只有真人管理员可以修改 AI 思考设置。");
+        const auto id = budget ? (args.size() == 4 ? args[3] : game_->kp_id()) :
+            effort ? (args.size() == 3 ? args[2] : game_->kp_id()) :
+                     (args.size() == 2 ? args[1] : game_->kp_id());
+        const auto group = game_->chat.group(actor_, group_);
+        if (std::find(group.members.begin(), group.members.end(), id) == group.members.end() ||
+            game_->chat.participant(id).type != ParticipantType::ai)
+            throw std::runtime_error("思考设置只能查看或修改当前群的 AI 成员。");
+        auto& agent = game_->participants.agent(id);
+        if (effort) agent.set_reasoning_effort(args[1]);
+        if (budget) agent.set_thinking_budget(args[2] == "unlimited"
+            ? std::optional<int>{} : std::optional<int>{number<int>(args[2])});
+        print_thinking(id, agent.thinking_state(group_));
     } else if (cmd == "/reset") {
         require_size(args, 1, 1);
         game_->chat.clear_messages(actor_, group_);

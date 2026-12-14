@@ -10,9 +10,8 @@ namespace coctrpg::ai {
 
 OllamaModelClient::OllamaModelClient(ModelConfig config, Records records)
     : ModelClient(std::move(config), std::move(records)) {
-    if (config_.reasoning_effort.empty() && !config_.thinking_budget) {
-        config_.reasoning_effort = "high";
-    }
+    if (config_.reasoning_effort == "medium")
+        throw std::invalid_argument("Ollama 思考档位支持 low、high、xhigh 或 off。");
 }
 
 std::string OllamaModelClient::request_url() const {

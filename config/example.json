@@ -4,6 +4,7 @@
     "base_url": "https://ark.cn-beijing.volces.com/api/v3",
     "name": "",
     "api_key_env": "ARK_API_KEY",
+    "reasoning_effort": "high",
     "timeout_seconds": 60
   },
   "agent": {

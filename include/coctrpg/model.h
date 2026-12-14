@@ -19,9 +19,10 @@ struct ModelConfig {
     // 当前模型适用单价；未知时留空，禁止猜测价格。
     nlohmann::json pricing = nlohmann::json::object();
     ModelBackend backend = ModelBackend::ollama;
-    // 空值使用服务默认；Ollama 子类默认开启 high 思考。
-    std::string reasoning_effort{};
-    // 支持此参数的服务可直接指定思考 token 预算，与 reasoning_effort 互斥。
+    // 用户选择的思考档位；空值兼容为 high，off/none 关闭思考。
+    std::string reasoning_effort = "high";
+    // 整个 AI 回合共享的思考 token 上限；未设置或 -1 表示不设上限。
+    // 请求内部可用 0 表示本轮预算耗尽。
     std::optional<int> thinking_budget{};
 };
 
@@ -60,6 +61,7 @@ struct ModelReply {
     std::vector<ToolCall> tool_calls;
     std::optional<std::uint64_t> prompt_tokens;
     std::optional<std::uint64_t> completion_tokens;
+    std::optional<std::uint64_t> reasoning_tokens;
     std::chrono::milliseconds elapsed{0};
     std::optional<WaitCondition> wait{};
     std::vector<ToolResult> tool_results;

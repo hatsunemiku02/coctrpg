@@ -67,11 +67,16 @@ Json request(const ModelConfig& config, const std::vector<Message>& messages,
     } else {
         document["tool_choice"] = "none";
     }
-    if (!config.reasoning_effort.empty()) {
-        document["reasoning_effort"] = config.reasoning_effort;
-    }
-    if (config.thinking_budget) {
-        document["enable_thinking"] = true;
+    const bool native = config.backend == ModelBackend::ollama;
+    const bool off = config.reasoning_effort == "off" || config.reasoning_effort == "none";
+    const bool exhausted = config.thinking_budget && *config.thinking_budget == 0;
+    document["reasoning_effort"] = off || (!native && exhausted)
+        ? (native ? "off" : "none") : config.reasoning_effort;
+    document["enable_thinking"] = !off && (native || !exhausted);
+    if (native) {
+        // 显式覆盖服务端默认预算，用户选择 unlimited 时也不受其环境变量限制。
+        document["thinking_budget"] = config.thinking_budget.value_or(-1);
+    } else if (config.thinking_budget && *config.thinking_budget > 0) {
         document["thinking_budget"] = *config.thinking_budget;
     }
     return document;
@@ -95,6 +100,9 @@ ModelReply reply(const Json& response, const char* reasoning_field) {
     if (response.contains("usage")) {
         result.prompt_tokens = token_count(response["usage"], "prompt_tokens");
         result.completion_tokens = token_count(response["usage"], "completion_tokens");
+        const auto details = response["usage"].find("completion_tokens_details");
+        if (details != response["usage"].end())
+            result.reasoning_tokens = token_count(*details, "reasoning_tokens");
     }
     if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) {
         const auto reason = choice["finish_reason"].get<std::string>();

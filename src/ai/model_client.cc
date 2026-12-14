@@ -162,16 +162,14 @@ ModelClient::ModelClient(ModelConfig config, Records records)
     if (config_.timeout_seconds < 1 || config_.timeout_seconds > 600) {
         throw std::invalid_argument("模型超时须在 1 至 600 秒之间。");
     }
-    if (!config_.reasoning_effort.empty() &&
-        config_.reasoning_effort != "none" && config_.reasoning_effort != "low" &&
-        config_.reasoning_effort != "medium" && config_.reasoning_effort != "high") {
-        throw std::invalid_argument("模型 reasoning_effort 须为 none、low、medium 或 high。");
+    if (config_.reasoning_effort.empty()) config_.reasoning_effort = "high";
+    if (config_.reasoning_effort != "none" && config_.reasoning_effort != "low" &&
+        config_.reasoning_effort != "medium" && config_.reasoning_effort != "high" &&
+        config_.reasoning_effort != "xhigh" && config_.reasoning_effort != "off") {
+        throw std::invalid_argument("模型 reasoning_effort 须为 low、medium、high、xhigh 或 off（兼容 none）。");
     }
-    if (config_.thinking_budget && *config_.thinking_budget < 1) {
-        throw std::invalid_argument("模型 thinking_budget 必须是正整数。");
-    }
-    if (config_.thinking_budget && !config_.reasoning_effort.empty()) {
-        throw std::invalid_argument("模型 thinking_budget 与 reasoning_effort 不能同时设置。");
+    if (config_.thinking_budget && *config_.thinking_budget < -1) {
+        throw std::invalid_argument("模型 thinking_budget 须为非负整数或 -1（不设上限）。");
     }
 }
 

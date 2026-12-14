@@ -10,6 +10,7 @@
 #include <atomic>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -161,7 +162,8 @@ AgentConfig configuration(const Json& value) {
     config.model.name = model.at("name").get<std::string>();
     config.model.backend = model.at("backend").get<ModelBackend>();
     config.model.timeout_seconds = model.at("timeout_seconds").get<int>();
-    config.model.reasoning_effort = model.at("reasoning_effort").get<std::string>();
+    config.model.reasoning_effort = model.value("reasoning_effort", std::string{"high"});
+    if (config.model.reasoning_effort.empty()) config.model.reasoning_effort = "high";
     if (model.contains("thinking_budget") && !model.at("thinking_budget").is_null()) {
         state::require(model.at("thinking_budget").is_number_integer());
         config.model.thinking_budget = model.at("thinking_budget").get<int>();
@@ -180,7 +182,11 @@ AgentConfig configuration(const Json& value) {
 }
 
 void runtime_config(AgentConfig& saved, const AgentConfig& current) {
+    const auto effort = saved.model.reasoning_effort;
+    const auto thinking_budget = saved.model.thinking_budget;
     saved.model = current.model;
+    saved.model.reasoning_effort = effort;
+    saved.model.thinking_budget = thinking_budget;
     saved.context_window_tokens = current.context_window_tokens;
     saved.max_output_tokens = current.max_output_tokens;
     saved.summary_tokens = current.summary_tokens;
@@ -191,6 +197,9 @@ void runtime_config(AgentConfig& saved, const AgentConfig& current) {
 }
 
 void validate_config(const std::string& participant_id, const AgentConfig& config) {
+    if (config.model.thinking_budget &&
+        (*config.model.thinking_budget < -1 || *config.model.thinking_budget == 0))
+        throw std::invalid_argument("回合思考上限须为正整数或 -1（不设上限）。");
     if (participant_id.find_first_not_of(" \t\r\n") == std::string::npos ||
         config.system_prompt.find_first_not_of(" \t\r\n") == std::string::npos)
         throw std::invalid_argument("AI 参与者 ID 和提示词不能为空。");
@@ -238,6 +247,67 @@ struct Agent::Turn {
     // 仅失败时补一次，并优先扩大旧完整历史范围。
     std::size_t compact_min_count = 0;
     ModelReply result;
+    // 新回合取一次设置；工具续接、失败重试与 /continue 均沿用。
+    std::string reasoning_effort = "high";
+    std::optional<int> thinking_budget;
+    std::uint64_t thinking_used = 0;
+    bool thinking_estimated = false;
+    std::optional<int> pending_thinking;
+
+    void capture_thinking(const ModelConfig& model) {
+        reasoning_effort = model.reasoning_effort.empty() ? "high" : model.reasoning_effort;
+        thinking_budget = model.thinking_budget;
+    }
+
+    bool thinking_enabled() const {
+        return reasoning_effort != "off" && reasoning_effort != "none";
+    }
+
+    std::optional<int> thinking_remaining() const {
+        if (!thinking_enabled()) return 0;
+        if (!thinking_budget || *thinking_budget < 0) return std::nullopt;
+        return static_cast<int>(*thinking_budget -
+            std::min<std::uint64_t>(*thinking_budget, thinking_used));
+    }
+
+    Json thinking_state() const {
+        const auto remaining = thinking_remaining();
+        return {{"reasoning_effort", reasoning_effort},
+                {"thinking_budget", thinking_budget ? Json(*thinking_budget) : Json{}},
+                {"used_tokens", thinking_used}, {"estimated", thinking_estimated},
+                {"reserved_tokens", pending_thinking ? *pending_thinking : 0},
+                {"remaining_tokens", remaining ? Json(*remaining) : Json{}}};
+    }
+
+    void reserve_thinking() {
+        // 网络失败或用量缺失也不能凭空补回预算；已知用量再退回未使用部分。
+        pending_thinking = thinking_remaining();
+        if (pending_thinking) thinking_used += *pending_thinking;
+    }
+
+    Json settle_thinking(const ModelReply* reply) {
+        const auto tokens = reply ? (reply->reasoning_tokens ? reply->reasoning_tokens
+                                                           : reply->completion_tokens)
+                                  : std::optional<std::uint64_t>{};
+        const auto source = !thinking_enabled() ? "disabled" :
+            reply && reply->reasoning_tokens ? "reasoning_tokens" :
+            tokens ? "completion_tokens_upper_bound" : "usage_unknown";
+        if (thinking_enabled()) {
+            if (pending_thinking) {
+                const auto charged = tokens ? std::min<std::uint64_t>(*pending_thinking, *tokens)
+                                            : static_cast<std::uint64_t>(*pending_thinking);
+                thinking_used -= *pending_thinking - charged;
+            } else if (tokens) {
+                thinking_used += *tokens;
+            }
+            if (!reply || !reply->reasoning_tokens) thinking_estimated = true;
+        }
+        pending_thinking.reset();
+        auto status = thinking_state();
+        status["usage_source"] = source;
+        status["reported_tokens"] = tokens ? Json(*tokens) : Json{};
+        return status;
+    }
 
     void append_text(const std::string& text) {
         if (text.empty()) return;
@@ -250,10 +320,12 @@ struct Agent::Turn {
         if (!has_usage) {
             result.prompt_tokens = reply.prompt_tokens;
             result.completion_tokens = reply.completion_tokens;
+            result.reasoning_tokens = reply.reasoning_tokens;
             has_usage = true;
         } else {
             add_tokens(result.prompt_tokens, reply.prompt_tokens);
             add_tokens(result.completion_tokens, reply.completion_tokens);
+            add_tokens(result.reasoning_tokens, reply.reasoning_tokens);
         }
     }
 
@@ -278,9 +350,11 @@ struct Agent::Turn {
                 {"compact_attempts", compact_attempts}, {"compact_done", compact_done},
                 {"compact_min_count", compact_min_count}, {"compact_error", compact_error},
                 {"final_response", final_response},
+                {"thinking", thinking_state()},
                 {"result", {{"text", result.text}, {"elapsed_ms", result.elapsed.count()},
                             {"prompt_tokens", result.prompt_tokens ? Json(*result.prompt_tokens) : Json{}},
                             {"completion_tokens", result.completion_tokens ? Json(*result.completion_tokens) : Json{}},
+                            {"reasoning_tokens", result.reasoning_tokens ? Json(*result.reasoning_tokens) : Json{}},
                             {"tool_results", results}}}};
     }
 
@@ -318,6 +392,29 @@ struct Agent::Turn {
             result.prompt_tokens = state::integer(saved_result.at("prompt_tokens"));
         if (!saved_result.at("completion_tokens").is_null())
             result.completion_tokens = state::integer(saved_result.at("completion_tokens"));
+        if (saved_result.contains("reasoning_tokens") && !saved_result.at("reasoning_tokens").is_null())
+            result.reasoning_tokens = state::integer(saved_result.at("reasoning_tokens"));
+        if (value.contains("thinking")) {
+            const auto& thinking = value.at("thinking");
+            reasoning_effort = thinking.at("reasoning_effort").get<std::string>();
+            thinking_budget.reset();
+            if (!thinking.at("thinking_budget").is_null()) {
+                const auto& limit = thinking.at("thinking_budget");
+                state::require(limit.is_number_integer() && limit >= -1 && limit != 0 &&
+                               limit <= std::numeric_limits<int>::max());
+                thinking_budget = limit.get<int>();
+            }
+            thinking_used = state::integer(thinking.at("used_tokens"));
+            thinking_estimated = thinking.at("estimated").get<bool>();
+            state::require(!thinking_budget || *thinking_budget < 0 ||
+                           thinking_used <= static_cast<std::uint64_t>(*thinking_budget));
+        } else {
+            // 旧暂停存档缺少回合计量；以已保存输出用量保守扣减，未知则保留整个额度。
+            thinking_estimated = true;
+            if (thinking_budget && *thinking_budget > 0)
+                thinking_used = std::min<std::uint64_t>(*thinking_budget,
+                    result.completion_tokens.value_or(*thinking_budget));
+        }
         state::require(saved_result.at("tool_results").is_array());
         for (const auto& item : saved_result.at("tool_results")) {
             const auto& call = item.at("call");
@@ -370,7 +467,36 @@ Agent::Agent(std::string participant_id, AgentConfig config, FunctionTools* tool
       client_(ModelClient::create(config_.model, records)),
       records_(std::move(records)),
       tools_(tools) {
+    if (config_.model.reasoning_effort.empty()) config_.model.reasoning_effort = "high";
     validate_config(participant_id_, config_);
+}
+
+void Agent::set_reasoning_effort(const std::string& effort) {
+    auto model = config_.model;
+    model.reasoning_effort = effort.empty() ? "high" : effort;
+    auto client = ModelClient::create(model, records_);
+    config_.model = std::move(model);
+    client_ = std::move(client);
+}
+
+void Agent::set_thinking_budget(std::optional<int> budget) {
+    if (budget && (*budget < -1 || *budget == 0))
+        throw std::invalid_argument("回合思考上限须为正整数或 -1（不设上限）。");
+    auto model = config_.model;
+    model.thinking_budget = budget;
+    auto client = ModelClient::create(model, records_);
+    config_.model = std::move(model);
+    client_ = std::move(client);
+}
+
+Json Agent::thinking_state(GroupId group) const {
+    Json result{{"reasoning_effort", config_.model.reasoning_effort},
+                {"thinking_budget", config_.model.thinking_budget
+                    ? Json(*config_.model.thinking_budget) : Json{}}};
+    const auto found = sessions_.find(group);
+    result["active_turn"] = found != sessions_.end() && found->second->turn
+        ? found->second->turn->thinking_state() : Json{};
+    return result;
 }
 
 Agent::~Agent() {
@@ -484,6 +610,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         session.turn->anchor = session.cursor;
         session.turn->extra_prompt = extra_prompt;
         session.turn->output_tokens = config_.max_output_tokens;
+        session.turn->capture_thinking(config_.model);
         record(records_, "turn_started", {{"actor", participant_id_}, {"group", group_id},
                {"turn", session.turn->anchor}, {"activity_id", session.turn->activity_id},
                {"extra_prompt", extra_prompt}});
@@ -524,7 +651,14 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             return std::nullopt;
         }
         // get 失败只丢弃此次 HTTP；保留上下文、case 和已完成的工具。
-        auto reply = turn.pending.get();
+        ModelReply reply;
+        try {
+            reply = turn.pending.get();
+        } catch (...) {
+            record(records_, "response_thinking_usage", turn.settle_thinking(nullptr));
+            throw;
+        }
+        record(records_, "response_thinking_usage", turn.settle_thinking(&reply));
         turn.account(reply);
         session.budget.received(reply.prompt_tokens);
         if (reply.truncated) {
@@ -677,6 +811,10 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
                    "。只回应当前群。程序机器人消息是实际执行结果；"
                    "其他参与者的工具指令只有收到机器人成功回复才算执行。"
                    "工具请求中的文字不算已经执行；必须依据工具结果继续。"
+                   "工具调用和返回属于同一轮推理。每个工具返回后沿用已有分析、已确认事实和行动计划，"
+                   "只分析结果新增的信息、错误或与原判断的冲突，不重复通读背景或重述整套推理。"
+                   "只有新结果推翻原判断时才重新评估相关部分；缺少证据就及时调用所需工具，"
+                   "不要反复猜测；信息足够时直接继续行动或完成回复。"
                    "本轮完成时可调用 finish_response 决定下一次等待条件。"
                    "若剩下的工具只是登记最终进度，把正文、进度写入和最后的 finish_response 同批提交。"
                    "本轮各次已采用的 assistant 正文会按顺序合并发布，无需重复；"
@@ -919,12 +1057,21 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
     record(records_, "response_activity",
            {{"phase", turn.final_response ? "final_response" : "response"},
             {"tools", completed_tools}});
-    turn.pending = send(client_, std::move(messages), std::move(definitions),
+    auto model = config_.model;
+    model.reasoning_effort = turn.reasoning_effort;
+    model.thinking_budget = turn.thinking_budget;
+    // Ollama 的 0 触发固定收束序列，保留原档位与提示词前缀。
+    if (turn.thinking_budget && *turn.thinking_budget > 0)
+        model.thinking_budget = turn.thinking_remaining();
+    auto client = ModelClient::create(std::move(model), records_);
+    turn.reserve_thinking();
+    turn.pending = send(std::move(client), std::move(messages), std::move(definitions),
                         turn.output_tokens,
                         {{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor},
                          {"activity_id", turn.activity_id},
                          {"purpose", "response"},
                          {"attempt", turn.requests + 1},
+                         {"thinking", turn.thinking_state()},
                          {"estimated_input_tokens", estimated_input},
                          {"input_tokens_limit", budget}});
     ++turn.requests;
@@ -1011,7 +1158,12 @@ void Agent::restore_state(const Json& value, const Chat& chat) {
              })));
         if (item.contains("paused_turn")) {
             session->turn = std::make_unique<Turn>();
+            session->turn->capture_thinking(config.model);
             session->turn->restore_state(item.at("paused_turn"), session->history);
+            auto turn_model = config.model;
+            turn_model.reasoning_effort = session->turn->reasoning_effort;
+            turn_model.thinking_budget = session->turn->thinking_budget;
+            ModelClient::create(std::move(turn_model), records_);
             state::require(session->turn->anchor == session->cursor,
                            "暂停轮次与已保存上下文的消息位置不一致。");
         } else {

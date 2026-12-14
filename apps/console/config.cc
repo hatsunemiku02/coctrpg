@@ -126,9 +126,9 @@ GameConfig load_config(const std::filesystem::path& path) {
     }
     if (model.contains("thinking_budget")) {
         const auto& budget = model["thinking_budget"];
-        if (!budget.is_number_integer() || budget < 1 ||
+        if (!budget.is_number_integer() || budget < -1 || budget == 0 ||
             budget > std::numeric_limits<int>::max()) {
-            throw std::runtime_error("配置项 thinking_budget 必须是正整数。");
+            throw std::runtime_error("配置项 thinking_budget 须为正整数或 -1（不设上限）。");
         }
         config.model.thinking_budget = budget.get<int>();
     }

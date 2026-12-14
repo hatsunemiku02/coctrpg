@@ -3,6 +3,7 @@
     "backend": "ollama",
     "base_url": "http://127.0.0.1:11434/v1",
     "name": "qwen4:35b-a3b",
+    "reasoning_effort": "high",
     "thinking_budget": 4096,
     "timeout_seconds": 300
   },
