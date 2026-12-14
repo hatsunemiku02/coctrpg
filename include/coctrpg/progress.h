@@ -30,7 +30,8 @@ class Progress {
 public:
     explicit Progress(ProgressAuthorization& authorization, Records records = {});
     std::vector<ProgressFact> read(const std::string& actor, GroupId group) const;
-    void update(const std::string& actor, ProgressFact fact);
+    // 返回实际保存的记录，供调用者发送变更回执。
+    nlohmann::json update(const std::string& actor, ProgressFact fact);
     void remove(const std::string& actor, const std::string& id);
     std::string context(const std::string& actor, GroupId group) const;
     std::string save(const std::string& actor) const;

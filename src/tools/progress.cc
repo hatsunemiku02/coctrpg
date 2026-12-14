@@ -92,7 +92,7 @@ std::vector<ProgressFact> Progress::read(const std::string& actor, GroupId group
     return result;
 }
 
-void Progress::update(const std::string& actor, ProgressFact fact) {
+nlohmann::json Progress::update(const std::string& actor, ProgressFact fact) {
     require_access(actor, ProgressOperation::write, fact.visibility, fact.group);
     const auto found = facts_.find(fact.id);
     if (found != facts_.end()) {
@@ -103,9 +103,11 @@ void Progress::update(const std::string& actor, ProgressFact fact) {
     next[id] = std::move(fact);
     validate(next);
     const auto before = found == facts_.end() ? Json{} : encode(found->second);
+    auto after = encode(next.at(id));
     facts_.swap(next);
     record(records_, "progress_changed",
-           {{"actor", actor}, {"id", id}, {"before", before}, {"after", encode(facts_.at(id))}});
+           {{"actor", actor}, {"id", id}, {"before", before}, {"after", after}});
+    return after;
 }
 
 void Progress::remove(const std::string& actor, const std::string& id) {

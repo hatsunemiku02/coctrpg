@@ -19,6 +19,8 @@ struct ToolDefinition {
     std::string name;
     std::string description;
     std::string parameters;
+    // 仅用于不需要模型解读返回内容的收尾写入；成功后可直接结束本轮。
+    bool can_finish_response = false;
 };
 
 struct ToolContext {
@@ -42,10 +44,13 @@ class FunctionTools {
 public:
     virtual ~FunctionTools() = default;
     virtual std::vector<ToolDefinition> definitions() const = 0;
-    // nullopt 表示等待外部输入；原调用必须保留，不能发送下一次模型请求。
+    // 已完成时返回含布尔字段 ok 的 JSON；nullopt 表示等待外部输入。
+    // 等待期间保留原调用，不能发送下一次模型请求。
     virtual std::optional<std::string> execute(const ToolContext& context, const ToolCall& call) = 0;
     virtual void cancel(const ToolContext&) {}
     virtual std::string context(const std::string&, GroupId) const { return {}; }
+    // 本轮开始时读取一次，后续变化通过工具结果提供。
+    virtual std::string turn_context(const std::string&, GroupId) const { return {}; }
 };
 
 }  // namespace coctrpg

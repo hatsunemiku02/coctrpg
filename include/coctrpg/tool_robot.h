@@ -38,6 +38,7 @@ public:
     std::optional<std::string> execute(const ToolContext& context, const ToolCall& call) override;
     void cancel(const ToolContext& context) override;
     std::string context(const std::string& actor, GroupId group) const override;
+    std::string turn_context(const std::string& actor, GroupId group) const override;
     nlohmann::json save_state() const;
     void restore_state(const nlohmann::json& state);
 
