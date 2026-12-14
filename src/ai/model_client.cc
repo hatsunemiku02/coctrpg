@@ -1,10 +1,12 @@
 #include "coctrpg/model_client.h"
+#include "ai/chat_completion_stream.h"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -32,6 +34,8 @@ public:
 struct ResponseBuffer {
     std::string body;
     bool too_large = false;
+    ChatCompletionStream* stream = nullptr;
+    std::exception_ptr error;
 };
 
 std::size_t receive_body(char* data, std::size_t size, std::size_t count,
@@ -47,7 +51,9 @@ std::size_t receive_body(char* data, std::size_t size, std::size_t count,
     }
     try {
         response.body.append(data, bytes);
+        if (response.stream) response.stream->append(data, bytes);
     } catch (...) {
+        response.error = std::current_exception();
         return 0;
     }
     return bytes;
@@ -230,6 +236,12 @@ void ModelClient::perform(
 
     static std::atomic<std::uint64_t> next_request{0};
     const auto request_id = std::to_string(++next_request);
+    ChatCompletionStream stream([&](const Json& progress) {
+        auto data = progress;
+        data["request_id"] = request_id;
+        record(records_, "model_activity", std::move(data));
+    });
+    if (document.value("stream", false)) response.stream = &stream;
     record(records_, "http_started", {{"request_id", request_id}, {"url", url},
            {"model", config_.name}, {"request", document}, {"pricing", config_.pricing}});
     const auto start = std::chrono::steady_clock::now();
@@ -238,7 +250,7 @@ void ModelClient::perform(
         std::chrono::steady_clock::now() - start);
     long status = 0;
     const auto info_result = curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &status);
-    const auto parsed = Json::parse(response.body, nullptr, false);
+    auto parsed = stream.seen() ? stream.snapshot() : Json::parse(response.body, nullptr, false);
     Json details{{"request_id", request_id}, {"model", config_.name}, {"http_status", status},
                  {"elapsed_us", std::chrono::duration_cast<std::chrono::microseconds>(
                       std::chrono::steady_clock::now() - start).count()},
@@ -246,10 +258,18 @@ void ModelClient::perform(
                  {"usage", parsed.is_object() ? parsed.value("usage", Json{}) : Json{}},
                  {"pricing", config_.pricing}};
     if (parsed.is_object() && parsed.contains("choices")) details["choices"] = parsed["choices"];
+    if (stream.seen()) details["assembled_response"] = parsed;
     try {
     if (response.too_large) throw std::runtime_error("模型响应超过 8 MiB，已停止接收。");
+    if (response.error) std::rethrow_exception(response.error);
     check_curl(result);
     check_curl(info_result);
+    if (stream.seen()) {
+        parsed = stream.finish();
+        details["assembled_response"] = parsed;
+        details["usage"] = parsed.value("usage", Json{});
+        details["choices"] = parsed.value("choices", Json::array());
+    }
     const auto detail = redact_key(error_message(parsed), config_.api_key);
     if (status < 200 || status >= 300) {
         throw std::runtime_error("模型请求返回 HTTP " + std::to_string(status) +

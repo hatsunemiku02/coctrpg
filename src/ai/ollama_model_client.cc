@@ -22,7 +22,12 @@ std::string OllamaModelClient::request_url() const {
 nlohmann::json OllamaModelClient::make_request(
     const std::vector<Message>& messages, const std::vector<ToolDefinition>& tools,
     int max_output_tokens) const {
-    return chat_completions::request(config_, messages, tools, max_output_tokens, "reasoning");
+    auto request = chat_completions::request(
+        config_, messages, tools, max_output_tokens, "reasoning");
+    request["stream"] = true;
+    request["stream_options"] = {{"include_usage", true}};
+    request["include_progress"] = true;
+    return request;
 }
 
 ModelReply OllamaModelClient::parse_response(const nlohmann::json& response) const {

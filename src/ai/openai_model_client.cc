@@ -21,8 +21,11 @@ std::string OpenAIModelClient::request_url() const {
 nlohmann::json OpenAIModelClient::make_request(
     const std::vector<Message>& messages, const std::vector<ToolDefinition>& tools,
     int max_output_tokens) const {
-    return chat_completions::request(
+    auto request = chat_completions::request(
         config_, messages, tools, max_output_tokens, "reasoning_content");
+    request["stream"] = true;
+    request["stream_options"] = {{"include_usage", true}};
+    return request;
 }
 
 ModelReply OpenAIModelClient::parse_response(const nlohmann::json& response) const {

@@ -44,6 +44,10 @@ private:
     struct Activity {
         std::string text;
         std::chrono::steady_clock::time_point since;
+        std::string phase;
+        std::string request_id;
+        std::uint64_t activity_id = 0;
+        std::vector<std::string> tools;
     };
 
     Records records_;

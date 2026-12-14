@@ -40,25 +40,35 @@ std::vector<std::string> arguments(const std::string& input) {
 }
 
 std::string tool_activity(const std::vector<std::string>& tools, bool reading) {
-    const auto has = [&](const std::string& name) {
-        return std::find(tools.begin(), tools.end(), name) != tools.end();
+    static const std::map<std::string, std::pair<std::string, std::string>> labels{
+        {"search_rules", {"检索规则书", "规则检索结果"}},
+        {"search_scenario", {"检索剧本", "剧本检索结果"}},
+        {"read_scenario", {"读取剧本正文", "剧本正文"}},
+        {"check", {"执行角色检定", "程序检定结果"}},
+        {"roll_dice", {"掷骰", "骰点结果"}},
+        {"list_characters", {"查询角色列表", "角色列表"}},
+        {"read_character", {"读取角色卡", "角色卡"}},
+        {"create_character", {"创建角色卡", "新角色卡"}},
+        {"change_character_value", {"修改角色数值", "角色数值修改结果"}},
+        {"set_character_items", {"更新角色物品", "物品更新结果"}},
+        {"set_character_tags", {"更新角色标签", "标签更新结果"}},
+        {"read_progress", {"读取剧情进度", "剧情进度"}},
+        {"update_progress", {"记录剧情进度", "进度记录结果"}},
+        {"remove_progress", {"删除进度条目", "进度删除结果"}},
+        {"finish_response", {"结束本轮并设置等待条件", "本轮结果"}},
     };
-    const auto rules = has("search_rules");
-    const auto scenario = has("search_scenario") || has("read_scenario");
-    if (rules && scenario)
-        return reading ? "正在阅读规则书和剧本并整理回复" : "正在查阅规则书和剧本";
-    if (rules)
-        return reading ? "正在阅读规则书并整理回复" : "正在查阅规则书";
-    if (scenario)
-        return reading ? "正在阅读剧本并思考剧情" : "正在查阅剧本";
-    if (has("check") || has("roll_dice"))
-        return reading ? "正在整理检定结果并思考剧情" : "正在掷骰和执行检定";
-    if (has("list_characters") || has("read_character") || has("create_character") ||
-        has("change_character_value") || has("set_character_items") || has("set_character_tags"))
-        return reading ? "正在核对角色信息并整理回复" : "正在读取或更新角色卡";
-    if (has("list_progress") || has("update_progress") || has("remove_progress"))
-        return "正在整理剧情进度";
-    return reading ? "正在思考并整理剧情回复" : "正在执行跑团工具";
+    std::vector<std::string> parts;
+    for (const auto& tool : tools) {
+        const auto found = labels.find(tool);
+        const auto part = found == labels.end() ? std::string{reading ? "其他工具结果" : "执行其他工具"} :
+            reading ? found->second.second : found->second.first;
+        if (std::find(parts.begin(), parts.end(), part) == parts.end()) parts.push_back(part);
+    }
+    if (parts.empty()) return reading ? "正在等待模型处理请求" : "正在执行工具";
+    std::string text = reading ? "正在读取对话历史与固定资料、" : "正在";
+    for (const auto& part : parts) text += part + "、";
+    text.resize(text.size() - std::string("、").size());
+    return text;
 }
 
 void require_size(const std::vector<std::string>& args, std::size_t min,
@@ -245,8 +255,8 @@ void print_debug(std::ostream& output, const nlohmann::json& entry) {
     if (type == "http_completed") {
         output << "请求 #" << data.at("request_id").get<std::string>()
                << "；HTTP " << data.at("http_status") << '\n';
-        const auto response = nlohmann::json::parse(
-            data.at("raw_response").get<std::string>(), nullptr, false);
+        const auto response = data.contains("assembled_response") ? data.at("assembled_response") :
+            nlohmann::json::parse(data.at("raw_response").get<std::string>(), nullptr, false);
         if (response.is_object() && response.contains("choices") &&
             response.at("choices").is_array()) {
             for (const auto& choice : response.at("choices")) {
@@ -594,7 +604,8 @@ void Console::observe_activity(const nlohmann::json& entry) {
         activities_.clear();
         return;
     }
-    if (type != "response_activity" && type != "tool_requested" &&
+    if (type != "response_activity" && type != "model_activity" && type != "http_started" &&
+        type != "turn_started" && type != "tool_requested" &&
         type != "response_paused" && type != "response_requested" &&
         type != "response_triggered" && type != "message_accumulated" &&
         type != "turn_finished" && type != "response_failed" &&
@@ -620,8 +631,53 @@ void Console::observe_activity(const nlohmann::json& entry) {
         return;
     }
     std::string text;
+    std::string phase = type;
+    auto found = activities_.find(key);
+    std::uint64_t activity_id = 0;
+    for (const auto* fields : {&context, &data})
+        if (fields->contains("activity_id") && fields->at("activity_id").is_number_integer() &&
+            fields->at("activity_id") > 0)
+            activity_id = fields->at("activity_id").get<std::uint64_t>();
+    if (type == "turn_started") {
+        activities_[key] = {"正在整理对话历史", std::chrono::steady_clock::now(),
+                            "preparing_context", {}, activity_id, {}};
+        return;
+    }
+    if (type == "http_started" || type == "model_activity") {
+        if (found == activities_.end() || activity_id == 0 ||
+            found->second.activity_id != activity_id) return;
+        // Summary requests keep their own status; cancelled background HTTP
+        // cannot attach to the new turn, even when its chat anchor is reused.
+        if (context.value("purpose", std::string{}) != "response") return;
+        const auto request = data.value("request_id", std::string{});
+        if (type == "http_started") {
+            found->second.request_id = request;
+            text = "正在等待模型处理请求";
+            phase = "waiting_model";
+        } else {
+            if (found->second.request_id != request) return;
+            phase = data.value("phase", std::string{});
+            if (phase == "preparing_model") text = "正在准备模型（排队或加载）";
+            else if (phase == "preparing_context") text = "正在整理对话历史与固定资料";
+            else if (phase == "reading_context") {
+                text = found->second.tools.empty() ? "正在读取对话历史与固定资料" :
+                    tool_activity(found->second.tools, true);
+                if (data.contains("processed") && data.at("processed").is_number_integer() &&
+                    data.contains("total") && data.at("total").is_number_integer() &&
+                    data.at("total") > 0 && data.at("processed") >= 0) {
+                    const auto total = data.at("total").get<std::int64_t>();
+                    const auto processed = std::min(total, data.at("processed").get<std::int64_t>());
+                    text += "（" + std::to_string(processed) + "/" +
+                            std::to_string(total) + " token）";
+                }
+            } else if (phase == "generating") text = "正在生成下一步行动";
+            else if (phase == "thinking") text = "正在思考下一步行动";
+            else if (phase == "writing") text = "正在撰写回复";
+            else if (phase == "preparing_tool") text = "正在生成工具调用参数";
+        }
+    }
     if (type == "response_activity") {
-        const auto phase = data.at("phase").get<std::string>();
+        phase = data.at("phase").get<std::string>();
         const auto tools = data.value("tools", std::vector<std::string>{});
         if (phase == "compaction") {
             text = "正在生成历史摘要";
@@ -636,8 +692,12 @@ void Console::observe_activity(const nlohmann::json& entry) {
         else if (phase == "waiting_for_tool")
             text = std::find(tools.begin(), tools.end(), "read_scenario") != tools.end()
                 ? "等待管理员审批剧本检索" : "等待管理员审批工具请求";
-        else if (phase == "final_response") text = "正在整理本轮结果";
-        else if (phase == "response") text = tool_activity(tools, true);
+        else if (phase == "final_response") text = "正在准备本轮最终回复";
+        else if (phase == "response") text = "正在准备模型请求";
+        if (found != activities_.end()) {
+            found->second.request_id.clear();
+            found->second.tools = tools;
+        }
     } else if (type == "tool_requested" && activities_.count(key)) {
         text = tool_activity({data.at("name").get<std::string>()}, false);
     } else if (type == "response_paused") {
@@ -650,9 +710,15 @@ void Console::observe_activity(const nlohmann::json& entry) {
         text = "正在等待发言收齐";
     }
     if (text.empty()) return;
-    const auto found = activities_.find(key);
-    if (found == activities_.end() || found->second.text != text)
-        activities_[key] = {std::move(text), std::chrono::steady_clock::now()};
+    if (type == "tool_requested") phase += ":" + data.at("name").get<std::string>();
+    if (found == activities_.end()) {
+        activities_[key] = {std::move(text), std::chrono::steady_clock::now(),
+                            phase, {}, activity_id, {}};
+    } else {
+        if (found->second.phase != phase) found->second.since = std::chrono::steady_clock::now();
+        found->second.phase = std::move(phase);
+        found->second.text = std::move(text);
+    }
 }
 
 std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
@@ -673,7 +739,7 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
         observe_activity(entry);
         if (!debug_) continue;
         const auto& context = entry.at("context");
-        if (context.contains("group") &&
+        if (context.contains("group") && context.at("group").is_number_integer() &&
             !before.count(context.at("group").get<GroupId>())) continue;
         print_debug(debug, entry);
     }

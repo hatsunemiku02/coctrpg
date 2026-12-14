@@ -19,6 +19,7 @@ namespace {
 
 using Json = nlohmann::json;
 std::atomic<int> request_count{0};
+std::atomic<std::uint64_t> next_activity{0};
 
 struct RequestTicket {
     RequestTicket() { ++request_count; }
@@ -193,6 +194,7 @@ int pending_requests() {
 }
 
 struct Agent::Turn {
+    const std::uint64_t activity_id = ++next_activity;
     std::uint64_t anchor = 0;
     std::string extra_prompt;
     // 未执行完的工具组不能压缩；已完成的组可以和历史一起交给模型压缩。
@@ -352,10 +354,12 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         session.turn->extra_prompt = extra_prompt;
         session.turn->output_tokens = config_.max_output_tokens;
         record(records_, "turn_started", {{"actor", participant_id_}, {"group", group_id},
-               {"turn", session.turn->anchor}, {"extra_prompt", extra_prompt}});
+               {"turn", session.turn->anchor}, {"activity_id", session.turn->activity_id},
+               {"extra_prompt", extra_prompt}});
     }
     auto& turn = *session.turn;
-    Recorder::Scope scope({{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor}});
+    Recorder::Scope scope({{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor},
+                           {"activity_id", turn.activity_id}});
     auto definitions = std::vector<ToolDefinition>{};
     if (!turn.final_response) {
         if (tools_) definitions = tools_->definitions();
@@ -713,6 +717,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             turn.compacting = compact(client_, std::move(prefix), fixed_context,
                 std::move(instructions), std::move(definitions), summary_tokens,
                 {{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor},
+                 {"activity_id", turn.activity_id},
                  {"purpose", "compaction"}, {"attempt", turn.requests + 1},
                  {"max_output_tokens", summary_tokens},
                  {"reserved_summary_tokens", summary_reserve},
@@ -732,6 +737,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
     turn.pending = send(client_, std::move(messages), std::move(definitions),
                         turn.output_tokens,
                         {{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor},
+                         {"activity_id", turn.activity_id},
                          {"purpose", "response"},
                          {"attempt", turn.requests + 1},
                          {"estimated_input_tokens", estimated_input},
