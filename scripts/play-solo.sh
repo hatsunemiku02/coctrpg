@@ -30,7 +30,7 @@ else
         exit 1
     fi
     model_api_key=""
-    key_env="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["model"].get("api_key_env", ""))' "$config_path")"
+    key_env="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("model", {}).get("api_key_env", ""))' "$config_path")"
     if [[ -n "$key_env" ]]; then
         [[ "$key_env" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { printf 'api_key_env 格式无效。\n' >&2; exit 1; }
         model_api_key="${!key_env-}"
