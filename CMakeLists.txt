@@ -115,11 +115,17 @@ if(BUILD_TESTING)
     target_include_directories(coctrpg_interrupt_test PRIVATE src)
     target_link_libraries(coctrpg_interrupt_test PRIVATE coctrpg_runtime)
     add_test(NAME sentence_stream COMMAND coctrpg_interrupt_test)
+    add_executable(coctrpg_cache_prefix_test tests/cache_prefix_test.cc)
+    target_link_libraries(coctrpg_cache_prefix_test PRIVATE coctrpg_runtime)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME interrupt_http COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/interrupt_http.py"
             "$<TARGET_FILE:coctrpg_interrupt_test>" "$<TARGET_FILE:coctrpg_cli>")
         set_tests_properties(interrupt_http PROPERTIES TIMEOUT 90)
+        add_test(NAME cache_prefix_http COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cache_prefix_http.py"
+            "$<TARGET_FILE:coctrpg_cache_prefix_test>")
+        set_tests_properties(cache_prefix_http PROPERTIES TIMEOUT 90)
     endif()
 endif()

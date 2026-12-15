@@ -121,6 +121,7 @@ void to_json(Json& value, const Message& message) {
     value = {{"role", message.role}, {"content", message.content},
              {"tool_call_id", message.tool_call_id}, {"reasoning", message.reasoning},
              {"response_items", message.response_items},
+             {"context_key", message.context_key},
              {"tool_calls", Json::array()}};
     for (const auto& call : message.tool_calls)
         value["tool_calls"].push_back(
@@ -132,6 +133,7 @@ void from_json(const Json& value, Message& message) {
     message.tool_call_id = value.at("tool_call_id").get<std::string>();
     message.reasoning = value.at("reasoning").get<std::string>();
     message.response_items = value.value("response_items", Json::array());
+    message.context_key = value.value("context_key", std::string{});
     if (!message.response_items.is_array())
         throw std::invalid_argument("AI 历史的 Responses 项目必须是数组。");
     if (!value.at("tool_calls").is_array())
@@ -200,9 +202,13 @@ ModelClient::ModelClient(ModelConfig config, Records records)
 ModelReply ModelClient::complete(const std::vector<Message>& messages,
                                 const std::vector<ToolDefinition>& tools,
                                 int max_output_tokens, Json context,
-                                std::shared_ptr<RequestControl> control) const {
+                                std::shared_ptr<RequestControl> control,
+                                bool allow_tools) const {
     ModelReply reply;
-    perform(make_request(messages, tools, max_output_tokens), request_url(), std::move(context),
+    auto document = make_request(messages, tools, max_output_tokens);
+    // 收束只禁用调用，保留同一份工具定义，避免改写模型输入的开头。
+    if (!allow_tools) document["tool_choice"] = "none";
+    perform(document, request_url(), std::move(context),
             [&](const Json& response, std::chrono::milliseconds elapsed) {
                 reply = parse_response(response);
                 reply.elapsed = elapsed;

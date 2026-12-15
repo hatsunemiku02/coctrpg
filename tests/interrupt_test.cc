@@ -166,7 +166,11 @@ int main(int argc, char** argv) try {
                 for (const auto* field : {"visible", "published_ids", "legacy", "sentences",
                      "request_text", "request_published", "publication_index"}) paused.erase(field);
                 paused["result"]["text"] = "第一句。";
-                paused["protocol"][0]["content"] = "第一句。";
+                for (auto& message : paused["protocol"])
+                    if (message["role"] == "assistant") {
+                        message["content"] = "第一句。";
+                        break;
+                    }
             }
             agent.restore_state(saved, game.chat);
             agent.resolve_request_limit(group, RequestLimitAction::continue_response);

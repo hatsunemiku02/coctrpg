@@ -22,6 +22,8 @@ struct Message {
     std::string tool_call_id{};
     std::string reasoning{};
     nlohmann::json response_items = nlohmann::json::array();
+    // 程序上下文的类别，仅用于去重和存档，不发送到模型协议。
+    std::string context_key{};
 };
 
 void to_json(nlohmann::json& value, const Message& message);
@@ -57,7 +59,8 @@ public:
                         const std::vector<ToolDefinition>& tools = {},
                         int max_output_tokens = 0,
                         nlohmann::json context = nlohmann::json::object(),
-                        std::shared_ptr<RequestControl> control = {}) const;
+                        std::shared_ptr<RequestControl> control = {},
+                        bool allow_tools = true) const;
     // fixed_context 只提供背景，不属于待压缩历史或返回的 messages。
     // max_output_tokens 是压缩输出预算；原生托管压缩由后端按目标处理。
     virtual CompactionReply compact(
