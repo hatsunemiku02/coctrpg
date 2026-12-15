@@ -37,7 +37,8 @@ CompactionReply OllamaModelClient::compact(
     const std::vector<Message>& messages, const std::string& fixed_context,
     const std::string& instructions,
     const std::vector<ToolDefinition>& tools,
-    int max_output_tokens, nlohmann::json context) const {
+    int max_output_tokens, nlohmann::json context,
+    std::shared_ptr<RequestControl> control) const {
     using Json = nlohmann::json;
     validate_messages(messages);
     Json input = Json::array();
@@ -107,7 +108,7 @@ CompactionReply OllamaModelClient::compact(
                 usage["output_tokens"] >= 0)
                 result.usage.completion_tokens = usage["output_tokens"].get<std::uint64_t>();
         }
-    });
+    }, std::move(control));
     return result;
 }
 

@@ -3,6 +3,9 @@
 #include "coctrpg/model.h"
 
 #include <memory>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <functional>
 #include <string>
 #include <vector>
@@ -31,6 +34,20 @@ struct CompactionReply {
     ModelReply usage;
 };
 
+// 网络线程只投递正文；主线程发布并确认后才继续读取。取消可唤醒投递等待。
+class RequestControl {
+public:
+    void cancel();
+    bool cancelled() const { return cancelled_.load(); }
+    void deliver(const std::string& text);
+    std::string take();
+private:
+    std::atomic<bool> cancelled_{false};
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::string text_;
+};
+
 // 上层只使用此接口；具体服务的请求格式与回复解析由子类实现。
 class ModelClient {
 public:
@@ -39,7 +56,8 @@ public:
     ModelReply complete(const std::vector<Message>& messages,
                         const std::vector<ToolDefinition>& tools = {},
                         int max_output_tokens = 0,
-                        nlohmann::json context = nlohmann::json::object()) const;
+                        nlohmann::json context = nlohmann::json::object(),
+                        std::shared_ptr<RequestControl> control = {}) const;
     // fixed_context 只提供背景，不属于待压缩历史或返回的 messages。
     // max_output_tokens 是压缩输出预算；原生托管压缩由后端按目标处理。
     virtual CompactionReply compact(
@@ -48,7 +66,8 @@ public:
         const std::string& instructions = {},
         const std::vector<ToolDefinition>& tools = {},
         int max_output_tokens = 0,
-        nlohmann::json context = nlohmann::json::object()) const;
+        nlohmann::json context = nlohmann::json::object(),
+        std::shared_ptr<RequestControl> control = {}) const;
     nlohmann::json identity() const;
 
 protected:
@@ -61,7 +80,8 @@ protected:
     void perform(const nlohmann::json& document, const std::string& url,
                  nlohmann::json context,
                  const std::function<void(const nlohmann::json&,
-                                          std::chrono::milliseconds)>& consume) const;
+                                          std::chrono::milliseconds)>& consume,
+                 std::shared_ptr<RequestControl> control = {}) const;
     ModelConfig config_;
 
 private:

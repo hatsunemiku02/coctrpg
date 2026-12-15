@@ -12,7 +12,8 @@ public:
                             const std::string& instructions,
                             const std::vector<ToolDefinition>& tools,
                             int max_output_tokens,
-                            nlohmann::json context) const override;
+                            nlohmann::json context,
+                            std::shared_ptr<RequestControl> control = {}) const override;
 
 private:
     std::string request_url() const override;

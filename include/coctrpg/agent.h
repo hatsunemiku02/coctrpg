@@ -24,6 +24,8 @@ public:
                                    const std::string& extra_prompt = {}) const;
     // 清空历史、移出群或撤销任务时丢弃旧轮次及摘要，不发布过时结果。
     void cancel(GroupId group) const;
+    // 保留已发布正文与已执行工具，停止网络和未执行工具；下一轮接收新输入。
+    bool interrupt(Chat& chat, GroupId group) const;
     bool waiting_for_tool(GroupId group) const;
     bool request_limit_reached(GroupId group) const;
     // 保留当前轮次、提示与执行结果；继续时重置请求、工具与压缩计数。

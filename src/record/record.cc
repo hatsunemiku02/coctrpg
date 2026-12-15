@@ -151,7 +151,7 @@ std::string record_statistics(const std::filesystem::path& path) {
     if (!file) throw std::runtime_error("无法打开日志。");
     std::set<std::string> started, completed;
     std::uint64_t input = 0, output = 0, cached = 0, reasoning = 0;
-    std::uint64_t tools = 0, tool_errors = 0, errors = 0, unknown = 0;
+    std::uint64_t tools = 0, tool_errors = 0, errors = 0, interrupted = 0, unknown = 0;
     double amount = 0;
     std::uint64_t unpriced = 0, malformed = 0;
     std::map<std::string, double> costs;
@@ -173,7 +173,9 @@ std::string record_statistics(const std::filesystem::path& path) {
             tool_errors += !data.value("ok", false);
         }
         if (type == "http_completed" && completed.insert(id).second) {
-            if (data.value("status", "") != "ok") ++errors;
+            const auto status = data.value("status", "");
+            if (status == "interrupted") ++interrupted;
+            else if (status != "ok") ++errors;
             const auto usage = data.value("usage", Json{});
             const auto valid_count = [](const Json& value) {
                 return value.is_number_integer() && value >= 0;
@@ -230,7 +232,9 @@ std::string record_statistics(const std::filesystem::path& path) {
     for (const auto& id : started) pending += !completed.count(id);
     std::ostringstream text;
     text << "HTTP 已完成 " << completed.size() << "，未完成 " << pending
-         << "，失败 " << errors << "；工具执行 " << tools << "，失败 " << tool_errors << "\n"
+         << "，失败 " << errors;
+    if (interrupted) text << "，打断 " << interrupted;
+    text << "；工具执行 " << tools << "，失败 " << tool_errors << "\n"
          << "输入 token " << input << "，输出 " << output
          << "，缓存输入 " << cached << "（已含在输入内），推理 "
          << reasoning << "（已含在输出内）\n";

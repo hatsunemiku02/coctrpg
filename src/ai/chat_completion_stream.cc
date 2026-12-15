@@ -15,11 +15,12 @@ void append_field(Json& target, const Json& source, const char* field) {
 }
 }
 
-ChatCompletionStream::ChatCompletionStream(std::function<void(const Json&)> activity)
+ChatCompletionStream::ChatCompletionStream(std::function<void(const Json&)> activity,
+                                         bool responses)
     : activity_(std::move(activity)),
       response_({{"choices", Json::array({{{"index", 0},
           {"message", {{"role", "assistant"}, {"content", ""}, {"reasoning", ""}}},
-          {"finish_reason", nullptr}}})}}) {}
+          {"finish_reason", nullptr}}})}}), responses_(responses) {}
 
 void ChatCompletionStream::append(const char* data, std::size_t size) {
     if (json_) return;
@@ -73,6 +74,26 @@ void ChatCompletionStream::event() {
     }
     const auto chunk = Json::parse(payload);
     if (!chunk.is_object()) throw std::runtime_error("模型流式事件必须是对象。");
+    if (responses_) {
+        const auto type = chunk.value("type", std::string{});
+        if (type == "response.output_item.added") {
+            const auto& item = chunk.at("item");
+            phases_[item.at("id").get<std::string>()] = item.value("phase", std::string{});
+            if (item.value("type", std::string{}) == "function_call") activity("preparing_tool");
+            if (item.value("type", std::string{}) == "reasoning") activity("thinking");
+        } else if (type == "response.output_text.delta") {
+            if (phases_.at(chunk.at("item_id").get<std::string>()) != "commentary")
+                activity("writing", {{"text_delta", chunk.at("delta")}});
+        } else if (type == "response.completed" || type == "response.incomplete" ||
+                   type == "response.failed") {
+            response_ = chunk.at("response");
+            done_ = finished_ = true;
+        } else if (type == "error") {
+            response_["error"] = chunk;
+            done_ = finished_ = true;
+        }
+        return;
+    }
     if (chunk.contains("error")) {
         response_["error"] = chunk.at("error");
         return;
@@ -110,7 +131,9 @@ void ChatCompletionStream::event() {
             append_field(message, delta, field);
             if (delta.contains(field) && delta.at(field).is_string() &&
                 !delta.at(field).get_ref<const std::string&>().empty())
-                activity(std::string(field) == "content" ? "writing" : "thinking");
+                activity(std::string(field) == "content" ? "writing" : "thinking",
+                    std::string(field) == "content" ? Json{{"text_delta", delta.at(field)}}
+                                                    : Json::object());
         }
         if (!delta.contains("tool_calls") || delta.at("tool_calls").is_null()) continue;
         if (!delta.at("tool_calls").is_array())
@@ -139,7 +162,7 @@ void ChatCompletionStream::event() {
 
 ChatCompletionStream::Json ChatCompletionStream::snapshot() const {
     auto result = response_;
-    if (!tools_.empty()) {
+    if (!responses_ && !tools_.empty()) {
         auto& calls = result["choices"][0]["message"]["tool_calls"] = Json::array();
         for (const auto& tool : tools_) calls.push_back(tool.second);
     }

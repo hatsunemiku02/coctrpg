@@ -108,3 +108,18 @@ set_target_properties(coctrpg_scenario PROPERTIES CXX_EXTENSIONS OFF)
 set_target_properties(coctrpg_runtime coctrpg_cli PROPERTIES
     CXX_EXTENSIONS OFF
 )
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(coctrpg_interrupt_test tests/interrupt_test.cc)
+    target_include_directories(coctrpg_interrupt_test PRIVATE src)
+    target_link_libraries(coctrpg_interrupt_test PRIVATE coctrpg_runtime)
+    add_test(NAME sentence_stream COMMAND coctrpg_interrupt_test)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME interrupt_http COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/interrupt_http.py"
+            "$<TARGET_FILE:coctrpg_interrupt_test>" "$<TARGET_FILE:coctrpg_cli>")
+        set_tests_properties(interrupt_http PROPERTIES TIMEOUT 90)
+    endif()
+endif()

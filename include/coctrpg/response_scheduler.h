@@ -36,6 +36,7 @@ public:
     void request(const std::string& actor, const std::string& participant_id,
                  GroupId group, const std::string& extra_prompt = {},
                  std::optional<RequestLimitAction> limit_action = std::nullopt);
+    bool interrupt(const std::string& actor, const std::string& participant_id, GroupId group);
     std::vector<ResponseEvent> poll(Clock::time_point now = Clock::now());
     bool has_work() const;
     bool has_unfinished(const std::string& participant_id, GroupId group) const;

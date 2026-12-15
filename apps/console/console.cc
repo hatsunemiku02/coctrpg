@@ -352,6 +352,8 @@ void Console::print_help() {
         << "/history                        读取当前群历史\n"
         << "/start                          管理员请 AI KP 导入角色并开始主持\n"
         << "/reply [AI的ID] [case名称]      请求 AI 回应，指定 case 仅管理员可用\n"
+        << "/interrupt [AI的ID]             打断当前群 AI，默认 KP；也可用 /stop\n"
+        << "  AI 逐句输出；发送普通对话会自动打断，并依据新输入继续。\n"
         << "/continue [AI的ID]              解除请求、工具或压缩暂停，继续原轮次（管理员）\n"
         << "/finish [AI的ID]                暂停后直接输出已有结果，禁用工具（管理员）\n"
         << "/thinking [AI的ID]              查看思考档位与回合剩余预算，默认 KP\n"
@@ -654,7 +656,8 @@ void Console::observe_activity(const nlohmann::json& entry) {
         type != "response_paused" && type != "response_requested" &&
         type != "response_triggered" && type != "message_accumulated" &&
         type != "turn_finished" && type != "response_failed" &&
-        type != "agent_cancelled" && type != "schedule_cancelled") return;
+        type != "agent_cancelled" && type != "schedule_cancelled" &&
+        type != "response_interrupted" && type != "turn_interrupted") return;
     const auto& context = entry.at("context");
     const auto& data = entry.at("data");
     std::string id;
@@ -671,7 +674,8 @@ void Console::observe_activity(const nlohmann::json& entry) {
     if (id.empty() || group == 0) return;
     const auto key = std::make_pair(id, group);
     if (type == "turn_finished" || type == "response_failed" ||
-        type == "agent_cancelled" || type == "schedule_cancelled") {
+        type == "agent_cancelled" || type == "schedule_cancelled" ||
+        type == "response_interrupted" || type == "turn_interrupted") {
         activities_.erase(key);
         return;
     }
@@ -752,7 +756,7 @@ void Console::observe_activity(const nlohmann::json& entry) {
         text = "正在排队等待模型";
     } else if (type == "message_accumulated" && !activities_.count(key) &&
                !game_->responses.has_unfinished(id, group)) {
-        // 运行期间的新发言只排下一轮，不能覆盖当前动作。
+        // 新发言中断原轮次后，显示下一轮的等待状态。
         text = "正在等待发言收齐";
     }
     if (text.empty()) return;
@@ -799,7 +803,8 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
     for (const auto& group : before) {
         for (const auto& message : game_->chat.messages(actor_, group.first)) {
             if (message.id > group.second &&
-                game_->chat.participant(message.sender_id).type == ParticipantType::robot) {
+                (game_->chat.participant(message.sender_id).type == ParticipantType::robot ||
+                 game_->chat.participant(message.sender_id).type == ParticipantType::ai)) {
                 output << "\n[群 " << group.first << "] "
                        << game_->chat.participant(message.sender_id).name << "：\n"
                        << message.text << "\n";
@@ -834,10 +839,10 @@ std::vector<ResponseEvent> Console::poll_responses(Input* terminal) {
         }
         // 检定可能涉及暗骰，仅向管理员显示摘要，不公开依据或工具原文。
         if (actor_ == game_->admin_id()) print_checks(output, event.group, event.reply);
-        output << "\n[群 " << event.group << "] "
-               << game_->chat.participant(event.participant_id).name << "：\n"
-               << (event.reply.text.empty() ? "（本轮继续等待）" : event.reply.text)
-               << "\n[耗时 " << event.reply.elapsed.count() << " ms";
+        if (event.reply.text.empty())
+            output << "\n[群 " << event.group << "] "
+                   << game_->chat.participant(event.participant_id).name << "：（本轮继续等待）\n";
+        output << "[耗时 " << event.reply.elapsed.count() << " ms";
         if (event.reply.prompt_tokens) {
             output << "，输入 " << *event.reply.prompt_tokens << " token";
         }
@@ -1086,6 +1091,12 @@ bool Console::command(const std::vector<std::string>& args) {
                                : RequestLimitAction::finish_response);
         std::cout << (cmd == "/continue" ? "请求、工具与压缩计数已归零，继续原轮次；思考预算保留。\n"
                                         : "正在依据已有结果直接输出本轮回复。\n");
+    } else if (cmd == "/interrupt" || cmd == "/stop") {
+        require_size(args, 1, 2);
+        const auto id = args.size() == 2 ? args[1] : game_->kp_id();
+        const auto stopped = game_->responses.interrupt(actor_, id, group_);
+        std::cout << (stopped ? "已打断，已发布内容和执行结果保留；等待你的下一条消息。\n"
+                             : "当前没有正在回应或排队的 AI 轮次。\n");
     } else if (cmd == "/thinking") {
         require_size(args, 1, 4);
         const bool budget = args.size() >= 2 && args[1] == "budget";

@@ -2,6 +2,7 @@
 
 #include "coctrpg/model_client.h"
 #include "ai/input_budget.h"
+#include "ai/sentence_buffer.h"
 #include "state.h"
 
 #include <nlohmann/json.hpp>
@@ -43,8 +44,9 @@ ToolDefinition finish_definition() {
     return {"finish_response",
             "结束本轮并决定下一次等待条件。可以单独调用；若只剩收尾性的进度写入，"
             "请把正文、允许收尾的进度工具和 finish_response 一起提交，并把 finish_response 放在最后。"
-            "程序确认同批写入成功后发布正文并结束。不能与检定、掷骰、检索或其他需要解读结果的工具同批。"
-            "公开回复写在 assistant 正文中，本轮各次正文会按顺序合并发布，无需重复。"
+            "程序确认同批写入成功后发布剩余正文并结束。不能与检定、掷骰、检索或其他需要解读结果的工具同批。"
+            "公开回复写在 assistant 正文中，完整短句逐句即时发布，无需重复。"
+            "已发布正文不可撤回，只能依据已确认的事实；尚未执行工具的结果须先调用工具再叙述。"
             "工具参数只控制等待，不承载回复。本轮没有正文表示不公开发言；"
             "wait_for 是当前群真人参与者 ID。"
             "收齐这些人的新发言并安静后再次回应；有新消息时等待上限也会触发。",
@@ -110,12 +112,14 @@ void add_tokens(std::optional<std::uint64_t>& total,
 // packaged_task 的 future 可以立即销毁；取消不等待网络线程。
 std::future<ModelReply> send(std::shared_ptr<ModelClient> client,
                             std::vector<Message> messages,
-                            std::vector<ToolDefinition> definitions, int output, Json context) {
+                            std::vector<ToolDefinition> definitions, int output, Json context,
+                            std::shared_ptr<RequestControl> control) {
     auto ticket = std::make_shared<RequestTicket>();
     std::packaged_task<ModelReply()> task(
         [ticket = std::move(ticket), client = std::move(client), messages = std::move(messages),
-         definitions = std::move(definitions), output, context = std::move(context)] {
-            return client->complete(messages, definitions, output, context);
+         definitions = std::move(definitions), output, context = std::move(context),
+         control = std::move(control)] {
+            return client->complete(messages, definitions, output, context, control);
         });
     auto result = task.get_future();
     std::thread(std::move(task)).detach();
@@ -125,15 +129,16 @@ std::future<ModelReply> send(std::shared_ptr<ModelClient> client,
 std::future<CompactionReply> compact(
     std::shared_ptr<ModelClient> client, std::vector<Message> messages,
     std::string fixed_context, std::string instructions,
-    std::vector<ToolDefinition> tools, int output, Json context) {
+    std::vector<ToolDefinition> tools, int output, Json context,
+    std::shared_ptr<RequestControl> control) {
     auto ticket = std::make_shared<RequestTicket>();
     std::packaged_task<CompactionReply()> task(
         [ticket = std::move(ticket), client = std::move(client),
          messages = std::move(messages), fixed_context = std::move(fixed_context),
          instructions = std::move(instructions),
          tools = std::move(tools), output,
-         context = std::move(context)] {
-            return client->compact(messages, fixed_context, instructions, tools, output, context);
+         context = std::move(context), control = std::move(control)] {
+            return client->compact(messages, fixed_context, instructions, tools, output, context, control);
         });
     auto result = task.get_future();
     std::thread(std::move(task)).detach();
@@ -239,6 +244,16 @@ struct Agent::Turn {
     bool request_limit_reached = false;
     bool final_response = false;
     std::future<ModelReply> pending;
+    std::shared_ptr<RequestControl> control;
+    SentenceBuffer sentences;
+    std::vector<std::pair<std::size_t, SentenceBuffer>> legacy;
+    std::string request_text;
+    std::string request_published;
+    std::map<std::size_t, std::string> visible;
+    std::optional<std::size_t> publication_index;
+    std::set<std::uint64_t> published_ids;
+    std::chrono::steady_clock::time_point next_sentence{};
+    ~Turn() { if (control) control->cancel(); }
     std::future<CompactionReply> compacting;
     std::size_t compact_count = 0;
     int compact_attempts = 0;
@@ -311,8 +326,51 @@ struct Agent::Turn {
 
     void append_text(const std::string& text) {
         if (text.empty()) return;
-        if (!result.text.empty()) result.text += "\n\n";
+        // 流式部分已经发布；非流式后端和旧暂停存档仍逐句补发。
+        if (text.compare(0, request_text.size(), request_text) != 0)
+            throw std::runtime_error("模型流式正文与最终回复不一致，已发布内容保留。");
+        sentences.append(text.substr(request_text.size()));
+        request_text = text;
+    }
+
+    void failed_request(const Records& records, const std::string& reason) {
+        record(records, "response_discarded", {{"text", sentences.pending()}, {"reason", reason}});
+        sentences = SentenceBuffer{};
+        if (!publication_index && !request_published.empty()) {
+            protocol.push_back({"assistant", request_published});
+            publication_index = protocol.size() - 1;
+            visible[*publication_index] = request_published;
+        }
+    }
+
+    bool publish(Chat& chat, const std::string& self, GroupId group,
+                 const Records& records, bool final) {
+        auto& buffer = legacy.empty() ? sentences : legacy.front().second;
+        auto available = buffer;
+        final = final || !legacy.empty();
+        if (available.take(final).empty()) return false;
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_sentence) return true;
+        const auto sentence = buffer.take(final);
+        if (legacy.empty()) {
+            request_published += sentence;
+            if (publication_index) visible[*publication_index] = request_published;
+        } else {
+            visible[legacy.front().first] += sentence;
+            if (buffer.pending().empty()) legacy.erase(legacy.begin());
+        }
+        const auto first = sentence.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) return true;
+        const auto last = sentence.find_last_not_of(" \t\r\n");
+        const auto text = sentence.substr(first, last - first + 1);
+        const auto message = chat.send_message(self, group, text);
+        published_ids.insert(message.id);
+        if (!result.text.empty()) result.text += '\n';
         result.text += text;
+        record(records, "response_sentence", {{"message_id", message.id}, {"text", text},
+            {"sentence", published_ids.size()}});
+        next_sentence = now + std::chrono::milliseconds(650);
+        return true;
     }
 
     void account(const ModelReply& reply) {
@@ -342,7 +400,16 @@ struct Agent::Turn {
         for (const auto& call : calls)
             saved_calls.push_back({{"id", call.id}, {"name", call.name},
                                    {"arguments", call.arguments}});
+        Json published = Json::array();
+        for (const auto& item : visible) published.push_back({item.first, item.second});
+        Json unpublished = Json::array();
+        for (const auto& item : legacy) unpublished.push_back({item.first, item.second.pending()});
         return {{"anchor", anchor}, {"extra_prompt", extra_prompt}, {"protocol", protocol},
+                {"published_ids", published_ids}, {"visible", published},
+                {"legacy", unpublished},
+                {"sentences", sentences.pending()}, {"request_text", request_text},
+                {"request_published", request_published},
+                {"publication_index", publication_index ? Json(*publication_index) : Json{}},
                 {"context_snapshot", context_snapshot ? Json(*context_snapshot) : Json{}},
                 {"calls", saved_calls}, {"next_call", next_call}, {"requests", requests},
                 {"output_tokens", output_tokens}, {"truncated_retries", truncated_retries},
@@ -364,6 +431,23 @@ struct Agent::Turn {
         if (value.contains("context_snapshot") && !value.at("context_snapshot").is_null())
             context_snapshot = value.at("context_snapshot").get<std::string>();
         protocol = value.at("protocol").get<std::vector<Message>>();
+        published_ids = value.value("published_ids", std::set<std::uint64_t>{});
+        for (const auto& item : value.value("visible", Json::array()))
+            visible.emplace(state::integer(item.at(0)), item.at(1).get<std::string>());
+        for (const auto& item : value.value("legacy", Json::array())) {
+            const auto index = state::integer(item.at(0));
+            state::require(index < protocol.size() && protocol[index].role == "assistant");
+            SentenceBuffer buffer;
+            buffer.append(item.at(1).get<std::string>());
+            legacy.emplace_back(index, std::move(buffer));
+        }
+        sentences.append(value.value("sentences", std::string{}));
+        request_text = value.value("request_text", std::string{});
+        request_published = value.value("request_published", std::string{});
+        if (value.contains("publication_index") && !value.at("publication_index").is_null()) {
+            publication_index = state::integer(value.at("publication_index"));
+            state::require(*publication_index < protocol.size());
+        }
         state::require(value.at("calls").is_array());
         for (const auto& call : value.at("calls"))
             calls.push_back({call.at("id").get<std::string>(), call.at("name").get<std::string>(),
@@ -387,6 +471,22 @@ struct Agent::Turn {
         final_response = value.at("final_response").get<bool>();
         const auto& saved_result = value.at("result");
         result.text = saved_result.at("text").get<std::string>();
+        if (!value.contains("published_ids") && !result.text.empty()) {
+            // 旧版暂停存档的正文尚未公开；继续后逐句发布，不能冒充已展示的事实。
+            std::size_t position = 0;
+            for (std::size_t i = 0; i < protocol.size(); ++i) {
+                const auto& message = protocol[i];
+                if (message.role != "assistant" || message.content.empty()) continue;
+                const auto at = result.text.find(message.content, position);
+                if (at == std::string::npos) continue;
+                SentenceBuffer buffer;
+                buffer.append(message.content);
+                legacy.emplace_back(i, std::move(buffer));
+                position = at + message.content.size();
+            }
+            state::require(!legacy.empty(), "旧暂停存档缺少正文对应的模型协议。");
+            result.text.clear();
+        }
         result.elapsed = std::chrono::milliseconds(state::integer(saved_result.at("elapsed_ms")));
         if (!saved_result.at("prompt_tokens").is_null())
             result.prompt_tokens = state::integer(saved_result.at("prompt_tokens"));
@@ -438,6 +538,17 @@ struct Agent::Turn {
             for (std::size_t i = next_call; i < calls.size(); ++i)
                 complete.push_back({"tool", "", {}, calls[i].id});
         }
+        for (const auto& item : visible)
+            state::require(item.first < protocol.size() &&
+                protocol[item.first].role == "assistant" &&
+                protocol[item.first].content.compare(0, item.second.size(), item.second) == 0,
+                "已发布正文与暂停轮次的模型协议不一致。");
+        if (!publication_index && !calls.empty()) {
+            const auto last = std::find_if(protocol.rbegin(), protocol.rend(),
+                [](const Message& message) { return message.role == "assistant"; });
+            if (last != protocol.rend())
+                publication_index = protocol.size() - 1 - std::distance(protocol.rbegin(), last);
+        }
         validate_messages(complete);
         request_limit_reached = true;
     }
@@ -451,11 +562,11 @@ struct Agent::Session {
     std::unique_ptr<Turn> turn;
 
     void sync(const Chat& chat, const std::string& self, GroupId group,
-              std::uint64_t skip = 0) {
+              const std::set<std::uint64_t>& skip = {}) {
         for (const auto& message : chat.messages(self, group)) {
             if (message.id <= cursor) continue;
             // 本轮最终回复已保存在模型协议中；仍接收请求期间到来的其他消息。
-            if (message.id != skip) history.push_back(chat_message(chat, self, message));
+            if (!skip.count(message.id)) history.push_back(chat_message(chat, self, message));
             cursor = message.id;
         }
     }
@@ -518,6 +629,52 @@ void Agent::cancel(GroupId group) const {
         record(records_, "agent_cancelled", {{"actor", participant_id_}, {"group", group}});
     }
     sessions_.erase(group);
+}
+
+bool Agent::interrupt(Chat& chat, GroupId group) const {
+    chat.require_access(participant_id_, ChatOperation::write, group);
+    const auto found = sessions_.find(group);
+    if (found == sessions_.end() || !found->second->turn) return false;
+    auto& session = *found->second;
+    auto& turn = *session.turn;
+    Recorder::Scope scope({{"actor", participant_id_}, {"group", group},
+                           {"turn", turn.anchor}, {"activity_id", turn.activity_id}});
+    if (turn.control) turn.control->cancel();
+    if (tools_) tools_->cancel({participant_id_, group, turn.anchor});
+    std::string discarded = turn.publication_index ? std::string{} : turn.sentences.pending();
+    for (std::size_t i = 0; i < turn.protocol.size(); ++i) {
+        auto& message = turn.protocol[i];
+        if (message.role != "assistant") continue;
+        const auto shown = turn.visible.find(i);
+        const auto text = shown == turn.visible.end() ? std::string{} : shown->second;
+        if (text != message.content) {
+            discarded += message.content.substr(std::min(text.size(), message.content.size()));
+            message.content = text;
+            message.reasoning.clear();
+            message.response_items = Json::array();
+        }
+    }
+    // 尚在流式接收的正文没有完整 assistant 工具协议，只保留实际发布部分。
+    if (!turn.publication_index && !turn.request_published.empty())
+        turn.protocol.push_back({"assistant", turn.request_published});
+    while (turn.next_call < turn.calls.size()) {
+        const auto& call = turn.calls[turn.next_call++];
+        const Json result{{"ok", false}, {"skipped", true}, {"interrupted", true},
+                          {"error", "玩家打断本轮，此工具未执行。"}};
+        turn.protocol.push_back({"tool", result.dump(), {}, call.id});
+        record(records_, "tool_skipped", {{"id", call.id}, {"name", call.name},
+               {"arguments", call.arguments}, {"result", result}});
+    }
+    validate_messages(turn.protocol);
+    session.history.insert(session.history.end(), turn.protocol.begin(), turn.protocol.end());
+    session.history.push_back({"system", "程序通知：玩家已打断上一轮。已发布正文和成功执行的工具"
+        "仍然有效；未发布叙述和标记 interrupted/skipped 的工具均未发生。"
+        "根据玩家最新输入继续，勿重复执行已有检定或修改。"});
+    session.sync(chat, participant_id_, group, turn.published_ids);
+    record(records_, "turn_interrupted", {{"published_text", turn.result.text},
+        {"discarded_text", discarded}, {"completed_tools", turn.result.tool_results.size()}});
+    session.turn.reset();
+    return true;
 }
 
 ModelReply Agent::respond(Chat& chat, GroupId group,
@@ -645,6 +802,26 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         turn.compacting.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
         return std::nullopt;
 
+    const auto terminal_pending = [&] {
+        return turn.next_call < turn.calls.size() &&
+            std::any_of(turn.calls.begin(), turn.calls.end(), is_finish_call);
+    };
+    const auto network_ready = turn.pending.valid() &&
+        turn.pending.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    // 一次 step 最多发布一句；已完成的网络先检查完整性，避免失败后继续播放缓冲。
+    if (!network_ready && (!terminal_pending() || !turn.legacy.empty()) &&
+        turn.publish(chat, participant_id_, group_id, records_, !turn.pending.valid()))
+        return std::nullopt;
+    if (!network_ready && turn.pending.valid() && turn.control) {
+        const auto delta = turn.control->take();
+        if (!delta.empty()) {
+            turn.request_text += delta;
+            turn.sentences.append(delta);
+            turn.publish(chat, participant_id_, group_id, records_, false);
+            return std::nullopt;
+        }
+    }
+
     if (turn.pending.valid()) {
         if (turn.pending.wait_for(std::chrono::milliseconds(0)) !=
             std::future_status::ready) {
@@ -656,12 +833,16 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             reply = turn.pending.get();
         } catch (...) {
             record(records_, "response_thinking_usage", turn.settle_thinking(nullptr));
+            turn.failed_request(records_, "network_or_protocol_failure");
             throw;
         }
         record(records_, "response_thinking_usage", turn.settle_thinking(&reply));
         turn.account(reply);
         session.budget.received(reply.prompt_tokens);
         if (reply.truncated) {
+            turn.failed_request(records_, "truncated");
+            if (!turn.request_published.empty())
+                throw std::runtime_error("模型回复被截断，已发布正文保留；请发送新消息或 /interrupt 后继续。");
             const auto next_output = std::min(
                 turn.output_tokens * 2,
                 std::max(config_.max_output_tokens, config_.context_window_tokens / 2));
@@ -681,6 +862,8 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             turn.append_text(reply.text);
             turn.protocol.push_back({"assistant", reply.text, {}, {}, std::move(reply.reasoning),
                                      std::move(reply.response_items)});
+            turn.publication_index = turn.protocol.size() - 1;
+            turn.visible[*turn.publication_index] = turn.request_published;
             turn.finished = true;
         } else {
             const auto terminal = std::find_if(
@@ -702,7 +885,8 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
                     }
                     finish_result(*terminal, chat, group);
                 } catch (const std::exception& error) {
-                    batch_error = std::string(error.what()) + " 本批工具未执行、正文未采用。";
+                    batch_error = std::string(error.what()) +
+                        " 本批工具未执行，未发布正文不采用；已发布正文保留，如有错误请纠正。";
                 }
             } else {
                 turn.append_text(reply.text);
@@ -710,9 +894,12 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             turn.protocol.push_back(
                 {"assistant", reply.text, reply.tool_calls, {}, std::move(reply.reasoning),
                  std::move(reply.response_items)});
+            turn.publication_index = turn.protocol.size() - 1;
+            turn.visible[*turn.publication_index] = turn.request_published;
             turn.calls = std::move(reply.tool_calls);
             turn.next_call = 0;
             if (!batch_error.empty()) {
+                turn.sentences = SentenceBuffer{};
                 for (const auto& call : turn.calls) {
                     const Json result{{"ok", false}, {"skipped", true}, {"error", batch_error}};
                     turn.protocol.push_back({"tool", result.dump(), {}, call.id});
@@ -731,6 +918,8 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             }
         }
     }
+    if (!terminal_pending() && turn.publish(chat, participant_id_, group_id, records_, true))
+        return std::nullopt;
     while (turn.next_call < turn.calls.size()) {
         const auto& call = turn.calls[turn.next_call];
         if (is_finish_call(call)) {
@@ -750,10 +939,14 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             const auto result = failure.empty()
                 ? Json{{"ok", true}, {"wait", *turn.result.wait}}
                 : Json{{"ok", false}, {"error", failure +
-                    " 本批正文未采用，请重新提交适用的正文；之前已采用的正文不用重复。"}};
+                    " 本批未发布正文不采用，请根据真实结果纠正；已发布正文不用重复。"}};
             if (failure.empty()) {
                 turn.append_text(std::prev(first_result)->content);
                 turn.finished = true;
+            } else {
+                record(records_, "response_discarded", {{"text", turn.sentences.pending()},
+                    {"reason", "terminal_batch_failure"}});
+                turn.sentences = SentenceBuffer{};
             }
             turn.protocol.push_back({"tool", result.dump(), {}, call.id});
             record_finish(records_, call, result);
@@ -779,14 +972,13 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         turn.result.tool_results.push_back({call, *result});
         ++turn.tool_count;
         ++turn.next_call;
+        // 给终端处理玩家输入的机会，不在同一次调度中连续执行整批工具。
+        return std::nullopt;
     }
     if (turn.finished) {
-        std::uint64_t published = 0;
-        if (!turn.result.text.empty()) {
-            published = chat.send_message(participant_id_, group_id, turn.result.text).id;
-        }
+        if (turn.publish(chat, participant_id_, group_id, records_, true)) return std::nullopt;
         session.history.insert(session.history.end(), turn.protocol.begin(), turn.protocol.end());
-        session.sync(chat, participant_id_, group_id, published);
+        session.sync(chat, participant_id_, group_id, turn.published_ids);
         auto result = std::move(turn.result);
         record(records_, "turn_finished", {{"text", result.text},
                {"wait", result.wait ? Json(*result.wait) : Json{}}});
@@ -1037,6 +1229,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
                     {"partial", end < target}});
             record(records_, "response_activity", {{"phase", "compaction"},
                    {"replaced_messages", end}, {"summary_inference", turn.compact_attempts}});
+            turn.control = std::make_shared<RequestControl>();
             turn.compacting = compact(client_, std::move(prefix), fixed_context,
                 std::move(instructions), std::move(definitions), summary_tokens,
                 {{"actor", participant_id_}, {"group", group_id}, {"turn", turn.anchor},
@@ -1046,7 +1239,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
                  {"reserved_summary_tokens", summary_reserve},
                  {"target_messages", target}, {"replaced_messages", end},
                  {"partial", end < target}, {"summary_inference", turn.compact_attempts},
-                 {"input_tokens_limit", compact_budget}});
+                 {"input_tokens_limit", compact_budget}}, turn.control);
             ++turn.requests;
             return std::nullopt;
         }
@@ -1064,6 +1257,10 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
     if (turn.thinking_budget && *turn.thinking_budget > 0)
         model.thinking_budget = turn.thinking_remaining();
     auto client = ModelClient::create(std::move(model), records_);
+    turn.request_text.clear();
+    turn.request_published.clear();
+    turn.publication_index.reset();
+    turn.control = std::make_shared<RequestControl>();
     turn.reserve_thinking();
     turn.pending = send(std::move(client), std::move(messages), std::move(definitions),
                         turn.output_tokens,
@@ -1073,7 +1270,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
                          {"attempt", turn.requests + 1},
                          {"thinking", turn.thinking_state()},
                          {"estimated_input_tokens", estimated_input},
-                         {"input_tokens_limit", budget}});
+                         {"input_tokens_limit", budget}}, turn.control);
     ++turn.requests;
     return std::nullopt;
 }
@@ -1160,6 +1357,11 @@ void Agent::restore_state(const Json& value, const Chat& chat) {
             session->turn = std::make_unique<Turn>();
             session->turn->capture_thinking(config.model);
             session->turn->restore_state(item.at("paused_turn"), session->history);
+            for (const auto id : session->turn->published_ids)
+                state::require(id > session->turn->anchor &&
+                    std::any_of(history.begin(), history.end(), [&](const ChatMessage& message) {
+                        return message.id == id && message.sender_id == participant_id_;
+                    }), "暂停轮次的已发布消息与群历史不一致。");
             auto turn_model = config.model;
             turn_model.reasoning_effort = session->turn->reasoning_effort;
             turn_model.thinking_budget = session->turn->thinking_budget;

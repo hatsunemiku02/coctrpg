@@ -36,11 +36,13 @@ struct ResponseBuffer {
     bool too_large = false;
     ChatCompletionStream* stream = nullptr;
     std::exception_ptr error;
+    RequestControl* control = nullptr;
 };
 
 std::size_t receive_body(char* data, std::size_t size, std::size_t count,
                          void* context) noexcept {
     auto& response = *static_cast<ResponseBuffer*>(context);
+    if (response.control && response.control->cancelled()) return 0;
     if (size != 0 && count > std::numeric_limits<std::size_t>::max() / size) {
         return 0;
     }
@@ -92,6 +94,28 @@ std::string redact_key(std::string text, const std::string& key) {
 }
 
 }  // namespace
+
+void RequestControl::cancel() {
+    cancelled_ = true;
+    changed_.notify_all();
+}
+
+void RequestControl::deliver(const std::string& text) {
+    if (text.empty()) return;
+    std::unique_lock<std::mutex> lock(mutex_);
+    changed_.wait(lock, [&] { return cancelled() || text_.empty(); });
+    if (cancelled()) return;
+    text_ = text;
+    changed_.wait(lock, [&] { return cancelled() || text_.empty(); });
+}
+
+std::string RequestControl::take() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto text = std::move(text_);
+    text_.clear();
+    changed_.notify_all();
+    return text;
+}
 
 void to_json(Json& value, const Message& message) {
     value = {{"role", message.role}, {"content", message.content},
@@ -175,26 +199,29 @@ ModelClient::ModelClient(ModelConfig config, Records records)
 
 ModelReply ModelClient::complete(const std::vector<Message>& messages,
                                 const std::vector<ToolDefinition>& tools,
-                                int max_output_tokens, Json context) const {
+                                int max_output_tokens, Json context,
+                                std::shared_ptr<RequestControl> control) const {
     ModelReply reply;
     perform(make_request(messages, tools, max_output_tokens), request_url(), std::move(context),
             [&](const Json& response, std::chrono::milliseconds elapsed) {
                 reply = parse_response(response);
                 reply.elapsed = elapsed;
-            });
+            }, std::move(control));
     return reply;
 }
 
 CompactionReply ModelClient::compact(const std::vector<Message>&,
                                     const std::string&,
                                     const std::string&,
-                                    const std::vector<ToolDefinition>&, int, Json) const {
+                                    const std::vector<ToolDefinition>&, int, Json,
+                                    std::shared_ptr<RequestControl>) const {
     throw std::runtime_error("当前模型后端尚未接入上下文压缩，原上下文保留。");
 }
 
 void ModelClient::perform(
     const Json& document, const std::string& url, Json context,
-    const std::function<void(const Json&, std::chrono::milliseconds)>& consume) const {
+    const std::function<void(const Json&, std::chrono::milliseconds)>& consume,
+    std::shared_ptr<RequestControl> control) const {
     Recorder::Scope scope(std::move(context));
     static const auto runtime = std::make_shared<CurlRuntime>();
     const auto request_runtime = runtime;  // 后台 HTTP 在退出时仍持有全局初始化状态。
@@ -219,6 +246,7 @@ void ModelClient::perform(
         headers.reset(next);
     }
     ResponseBuffer response;
+    response.control = control.get();
     check_curl(curl_easy_setopt(handle.get(), CURLOPT_URL, url.c_str()));
     check_curl(curl_easy_setopt(handle.get(), CURLOPT_HTTPHEADER, headers.get()));
     check_curl(curl_easy_setopt(handle.get(), CURLOPT_POSTFIELDS, request.c_str()));
@@ -231,14 +259,25 @@ void ModelClient::perform(
     check_curl(curl_easy_setopt(handle.get(), CURLOPT_TIMEOUT,
                                static_cast<long>(config_.timeout_seconds)));
     check_curl(curl_easy_setopt(handle.get(), CURLOPT_NOSIGNAL, 1L));
+    if (control) {
+        check_curl(curl_easy_setopt(handle.get(), CURLOPT_NOPROGRESS, 0L));
+        check_curl(curl_easy_setopt(handle.get(), CURLOPT_XFERINFODATA, control.get()));
+        check_curl(curl_easy_setopt(handle.get(), CURLOPT_XFERINFOFUNCTION,
+            +[](void* value, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+                return static_cast<RequestControl*>(value)->cancelled() ? 1 : 0;
+            }));
+    }
 
     static std::atomic<std::uint64_t> next_request{0};
     const auto request_id = std::to_string(++next_request);
     ChatCompletionStream stream([&](const Json& progress) {
         auto data = progress;
+        if (control && progress.contains("text_delta"))
+            control->deliver(progress.at("text_delta").get<std::string>());
+        data.erase("text_delta");
         data["request_id"] = request_id;
         record(records_, "model_activity", std::move(data));
-    });
+    }, url.size() >= 10 && url.compare(url.size() - 10, 10, "/responses") == 0);
     if (document.value("stream", false)) response.stream = &stream;
     record(records_, "http_started", {{"request_id", request_id}, {"url", url},
            {"model", config_.name}, {"request", document}, {"pricing", config_.pricing}});
@@ -258,6 +297,7 @@ void ModelClient::perform(
     if (parsed.is_object() && parsed.contains("choices")) details["choices"] = parsed["choices"];
     if (stream.seen()) details["assembled_response"] = parsed;
     try {
+    if (control && control->cancelled()) throw std::runtime_error("模型请求已打断。");
     if (response.too_large) throw std::runtime_error("模型响应超过 8 MiB，已停止接收。");
     if (response.error) std::rethrow_exception(response.error);
     check_curl(result);
@@ -281,7 +321,7 @@ void ModelClient::perform(
     details["status"] = "ok";
     record(records_, "http_completed", std::move(details));
     } catch (const std::exception& error) {
-        details["status"] = "error";
+        details["status"] = control && control->cancelled() ? "interrupted" : "error";
         details["error"] = error.what();
         record(records_, "http_completed", std::move(details));
         throw;

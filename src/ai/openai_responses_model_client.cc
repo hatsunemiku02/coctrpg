@@ -86,6 +86,7 @@ Json OpenAIResponsesModelClient::make_request(
     const std::vector<Message>& messages, const std::vector<ToolDefinition>& tools,
     int max_output_tokens) const {
     Json document{{"model", config_.name}, {"input", input_items(messages)},
+                  {"stream", true},
                   {"store", false}, {"truncation", "disabled"},
                   {"include", Json::array({"reasoning.encrypted_content"})}};
     if (max_output_tokens > 0) document["max_output_tokens"] = max_output_tokens;
@@ -158,7 +159,8 @@ CompactionReply OpenAIResponsesModelClient::compact(
     const std::vector<Message>& messages, const std::string& fixed_context,
     const std::string& summary_instructions,
     const std::vector<ToolDefinition>&,
-    int max_output_tokens, Json context) const {
+    int max_output_tokens, Json context,
+    std::shared_ptr<RequestControl> control) const {
     Json document{{"model", config_.name}, {"input", input_items(messages)}};
     auto instructions = summary_instructions;
     if (!fixed_context.empty()) {
@@ -202,7 +204,7 @@ CompactionReply OpenAIResponsesModelClient::compact(
         result.messages.push_back(std::move(message));
         usage(response, result.usage);
         result.usage.elapsed = elapsed;
-    });
+    }, std::move(control));
     return result;
 }
 

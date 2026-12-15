@@ -144,6 +144,18 @@ struct ResponseScheduler::Impl {
                 if (!ordinary(message, chat)) {
                     continue;
                 }
+                if (entry.unfinished) {
+                    participants.agent(item.first.first).interrupt(chat, item.first.second);
+                    entry.running = false;
+                    entry.unfinished = false;
+                    entry.failed = false;
+                    entry.forced = false;
+                    entry.extra_prompt.clear();
+                    entry.wait.participants.clear();
+                    record(chat.records(), "response_interrupted", {
+                        {"actor", item.first.first}, {"group", item.first.second},
+                        {"requested_by", message.sender_id}, {"message_id", message.id}});
+                }
                 if (!entry.pending) {
                     entry.first = now;
                 }
@@ -264,6 +276,29 @@ void ResponseScheduler::request(const std::string& actor,
     record(impl_->chat.records(), "response_requested", {{"actor", participant_id}, {"group", group},
            {"requested_by", actor}, {"extra_prompt", entry.extra_prompt},
            {"resuming", entry.unfinished}});
+}
+
+bool ResponseScheduler::interrupt(const std::string& actor,
+                                  const std::string& participant_id, GroupId group) {
+    impl_->chat.require_access(actor, ChatOperation::write, group);
+    const auto target = impl_->chat.group(actor, group);
+    if (impl_->chat.participant(actor).type != ParticipantType::human ||
+        std::find(target.members.begin(), target.members.end(), actor) == target.members.end() ||
+        std::find(target.members.begin(), target.members.end(), participant_id) == target.members.end())
+        throw std::runtime_error("打断需要当前群真人成员身份，且目标 AI 在当前群。");
+    auto& agent = impl_->participants.agent(participant_id);
+    watch(participant_id);
+    // 不先 scan：显式停止也撤销已排队的下一轮，等待玩家的新发言。
+    const auto history = impl_->chat.messages(actor, group);
+    const auto stopped = agent.interrupt(impl_->chat, group);
+    auto& entry = impl_->entries[{participant_id, group}];
+    const auto queued = entry.pending || entry.forced;
+    entry = impl_->make_entry(target);
+    entry.seen = history.empty() ? 0 : history.back().id;
+    entry.consumed = entry.seen;
+    record(impl_->chat.records(), "response_interrupted", {{"actor", participant_id},
+        {"group", group}, {"requested_by", actor}, {"explicit", true}, {"stopped", stopped || queued}});
+    return stopped || queued;
 }
 
 std::vector<ResponseEvent> ResponseScheduler::poll(Clock::time_point now) {

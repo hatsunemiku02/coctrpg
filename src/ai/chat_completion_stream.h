@@ -13,7 +13,8 @@ namespace coctrpg::ai {
 class ChatCompletionStream {
 public:
     using Json = nlohmann::json;
-    explicit ChatCompletionStream(std::function<void(const Json&)> activity);
+    explicit ChatCompletionStream(std::function<void(const Json&)> activity,
+                                  bool responses = false);
     void append(const char* data, std::size_t size);
     Json finish();
     Json snapshot() const;
@@ -33,6 +34,8 @@ private:
     bool finished_ = false;
     Json response_;
     std::map<int, Json> tools_;
+    bool responses_ = false;
+    std::map<std::string, std::string> phases_;
 };
 
 }  // namespace coctrpg::ai
