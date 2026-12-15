@@ -5,8 +5,13 @@
 namespace coctrpg::ai {
 
 class ModelClient;
+namespace native {
+struct Turn;
+struct Session;
+struct RequestContext;
+}
 
-// 原生模型循环：工具协议、流式发布、预算、压缩与原生会话状态。
+// 原生会话生命周期与回合协调；工具只能经 AgentHost 执行。
 class NativeAgent final : public Agent {
 public:
     NativeAgent(AgentHost host, AgentConfig config);
@@ -30,8 +35,12 @@ protected:
     void import_state(const nlohmann::json&) override;
 
 private:
-    struct Turn;
-    struct Session;
+    using Turn = native::Turn;
+    using Session = native::Session;
+    void pause_tools(Turn&) const;
+    bool receive_response(const ChatGroup&, Session&, const std::vector<ToolDefinition>&) const;
+    bool advance_tools(const ChatGroup&, Session&) const;
+    void start_request(GroupId, Session&, std::vector<ToolDefinition>, native::RequestContext) const;
     std::string participant_id_;
     AgentConfig config_;
     std::shared_ptr<ModelClient> client_;

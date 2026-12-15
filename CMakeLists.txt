@@ -38,6 +38,10 @@ add_library(coctrpg_runtime STATIC
     src/ai/agent/agent_host.cc
     src/ai/agent/agent_factory.cc
     src/ai/agent/native/native_agent.cc
+    src/ai/agent/native/native_context.cc
+    src/ai/agent/native/native_publication.cc
+    src/ai/agent/native/native_state.cc
+    src/ai/agent/native/native_turn.cc
     src/ai/model/model_client.cc
     src/ai/model/model_client_factory.cc
     src/ai/model/protocol/chat_completions.cc
@@ -122,6 +126,10 @@ if(BUILD_TESTING)
     target_include_directories(coctrpg_interrupt_test PRIVATE src)
     target_link_libraries(coctrpg_interrupt_test PRIVATE coctrpg_runtime)
     add_test(NAME sentence_stream COMMAND coctrpg_interrupt_test)
+    add_executable(coctrpg_native_state_test tests/native_state_test.cc)
+    target_include_directories(coctrpg_native_state_test PRIVATE src)
+    target_link_libraries(coctrpg_native_state_test PRIVATE coctrpg_runtime)
+    add_test(NAME native_state COMMAND coctrpg_native_state_test)
     add_executable(coctrpg_cache_prefix_test tests/cache_prefix_test.cc)
     target_link_libraries(coctrpg_cache_prefix_test PRIVATE coctrpg_runtime)
     find_package(Python3 COMPONENTS Interpreter QUIET)
