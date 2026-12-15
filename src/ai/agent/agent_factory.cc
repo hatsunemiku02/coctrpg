@@ -1,6 +1,7 @@
 #include "coctrpg/agent_factory.h"
 
 #include "ai/agent/native/native_agent.h"
+#include "ai/agent/opencode/opencode_agent.h"
 #include "state.h"
 
 #include <stdexcept>
@@ -22,9 +23,24 @@ public:
     }
 };
 
+class OpenCodeProvider final : public AgentProvider {
+public:
+    std::string name() const override { return "opencode"; }
+    std::unique_ptr<Agent> create(AgentHost host, AgentConfig config) const override {
+        return std::make_unique<OpenCodeAgent>(std::move(host), std::move(config));
+    }
+    std::unique_ptr<Agent> from_state(AgentHost host, const nlohmann::json& value,
+                                    const std::vector<const Agent*>& configured) const override {
+        return OpenCodeAgent::from_state(std::move(host), value, configured);
+    }
+};
+
 }  // namespace
 
-AgentFactory::AgentFactory() { register_provider(std::make_shared<NativeProvider>()); }
+AgentFactory::AgentFactory() {
+    register_provider(std::make_shared<NativeProvider>());
+    register_provider(std::make_shared<OpenCodeProvider>());
+}
 
 void AgentFactory::register_provider(std::shared_ptr<const AgentProvider> value) {
     if (!value || value->name().empty())

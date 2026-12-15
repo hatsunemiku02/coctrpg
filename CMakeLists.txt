@@ -42,6 +42,10 @@ add_library(coctrpg_runtime STATIC
     src/ai/agent/native/native_publication.cc
     src/ai/agent/native/native_state.cc
     src/ai/agent/native/native_turn.cc
+    src/ai/agent/opencode/transport.cc
+    src/ai/agent/opencode/mcp_bridge.cc
+    src/ai/agent/opencode/opencode_agent.cc
+    src/ai/agent/opencode/opencode_state.cc
     src/ai/model/model_client.cc
     src/ai/model/model_client_factory.cc
     src/ai/model/protocol/chat_completions.cc
@@ -86,6 +90,9 @@ target_link_libraries(coctrpg_runtime
     PRIVATE CURL::libcurl Threads::Threads
 )
 target_compile_features(coctrpg_runtime PUBLIC cxx_std_17)
+if(WIN32)
+    target_link_libraries(coctrpg_runtime PRIVATE ws2_32)
+endif()
 
 add_executable(coctrpg_cli
     apps/console/config.cc
@@ -130,10 +137,16 @@ if(BUILD_TESTING)
     target_include_directories(coctrpg_native_state_test PRIVATE src)
     target_link_libraries(coctrpg_native_state_test PRIVATE coctrpg_runtime)
     add_test(NAME native_state COMMAND coctrpg_native_state_test)
+    add_executable(coctrpg_opencode_agent_test tests/opencode_agent_test.cc)
+    target_link_libraries(coctrpg_opencode_agent_test PRIVATE coctrpg_runtime)
     add_executable(coctrpg_cache_prefix_test tests/cache_prefix_test.cc)
     target_link_libraries(coctrpg_cache_prefix_test PRIVATE coctrpg_runtime)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME opencode_http COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/opencode_http.py"
+            "$<TARGET_FILE:coctrpg_opencode_agent_test>")
+        set_tests_properties(opencode_http PROPERTIES TIMEOUT 90)
         add_test(NAME interrupt_http COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/interrupt_http.py"
             "$<TARGET_FILE:coctrpg_interrupt_test>" "$<TARGET_FILE:coctrpg_cli>")
