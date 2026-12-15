@@ -1,7 +1,7 @@
 #include "coctrpg/game.h"
 #include "coctrpg/model_client.h"
-#include "ai/chat_completion_stream.h"
-#include "ai/sentence_buffer.h"
+#include "ai/model/protocol/chat_completion_stream.h"
+#include "ai/agent/native/sentence_buffer.h"
 
 #include <future>
 #include <iostream>
@@ -153,14 +153,15 @@ int main(int argc, char** argv) try {
         Tools tools;
         tools.waiting = mode == "waiting";
         tools.fail_once = mode == "batch_failure";
-        ai::Agent agent("kp", config, &tools, records);
+        auto runtime = ai::AgentFactory{}.create(ai::AgentHost(game.chat, "kp", &tools), config);
+        auto& agent = *runtime;
         if (mode == "pause_resume" || mode == "legacy_resume") {
             until([&] {
-                try { agent.step(game.chat, group); }
+                try { agent.step(group); }
                 catch (const std::exception&) { require(agent.request_limit_reached(group), "pause type"); }
                 return agent.request_limit_reached(group);
             });
-            auto saved = agent.save_state(game.chat);
+            auto saved = agent.save_state();
             if (mode == "legacy_resume") {
                 auto& paused = saved["sessions"][0]["paused_turn"];
                 for (const auto* field : {"visible", "published_ids", "legacy", "sentences",
@@ -172,20 +173,20 @@ int main(int argc, char** argv) try {
                         break;
                     }
             }
-            agent.restore_state(saved, game.chat);
+            agent.restore_state(saved);
             agent.resolve_request_limit(group, RequestLimitAction::continue_response);
-            agent.respond(game.chat, group);
+            agent.respond(group);
             require(visible(game, group) == std::vector<std::string>{"第一句。", "第二句。"},
                     "paused continuation must not lose or repeat narration");
             require(tools.first == 1 && tools.second == 1, "resume pending tool exactly once");
         } else if (mode == "empty") {
-            const auto reply = agent.respond(game.chat, group);
+            const auto reply = agent.respond(group);
             require(reply.text.empty() && visible(game, group).empty() && reply.wait.has_value(),
                     "intentional empty finish must keep waiting");
         } else if (mode == "normal" || mode == "nonstream" || mode == "batch" ||
                    mode == "intermediate" || mode == "invalid_batch" ||
                    mode == "batch_failure" || mode == "truncated") {
-            const auto reply = agent.respond(game.chat, group);
+            const auto reply = agent.respond(group);
             require(visible(game, group) == std::vector<std::string>{"第一句。", "第二句。"},
                     "complete reply must publish each sentence exactly once");
             require(reply.text == "第一句。\n第二句。", "reply aggregate matches chat");
@@ -195,37 +196,37 @@ int main(int argc, char** argv) try {
                 require(tools.first == 0 && tools.second == 0, "invalid batch cannot execute tools");
         } else {
             if (mode == "tool") {
-                until([&] { agent.step(game.chat, group); return tools.first == 1; });
+                until([&] { agent.step(group); return tools.first == 1; });
                 require(tools.second == 0, "one tool per scheduler step");
             } else if (mode == "waiting") {
-                until([&] { agent.step(game.chat, group); return agent.waiting_for_tool(group); });
+                until([&] { agent.step(group); return agent.waiting_for_tool(group); });
             } else if (mode == "paused") {
                 until([&] {
-                    try { agent.step(game.chat, group); }
+                    try { agent.step(group); }
                     catch (const std::exception&) { require(agent.request_limit_reached(group), "pause type"); }
                     return agent.request_limit_reached(group);
                 });
                 require(tools.first == 1, "previous completed tool must remain");
-                const auto saved = agent.save_state(game.chat);
-                agent.restore_state(saved, game.chat);
+                const auto saved = agent.save_state();
+                agent.restore_state(saved);
             } else if (mode == "late") {
-                agent.step(game.chat, group);
+                agent.step(group);
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             } else if (mode == "failure") {
-                until([&] { agent.step(game.chat, group); return !visible(game, group).empty(); });
+                until([&] { agent.step(group); return !visible(game, group).empty(); });
                 until([&] {
-                    try { agent.step(game.chat, group); return false; }
+                    try { agent.step(group); return false; }
                     catch (const std::exception&) { return true; }
                 });
             } else {
-                until([&] { agent.step(game.chat, group); return !visible(game, group).empty(); });
+                until([&] { agent.step(group); return !visible(game, group).empty(); });
                 require(visible(game, group) == std::vector<std::string>{"第一句。"}, "publish before HTTP ends");
             }
             game.chat.send_message("player", group, "我打断并改变行动");
             const auto before = Clock::now();
-            require(agent.interrupt(game.chat, group), "interruption must retain active session");
+            require(agent.interrupt(group), "interruption must retain active session");
             require(Clock::now() - before < std::chrono::milliseconds(100), "nonblocking interruption");
-            const auto state = agent.save_state(game.chat);
+            const auto state = agent.save_state();
             for (const auto& session : state.at("sessions")) {
                 const auto history = session.at("history").get<std::vector<ai::Message>>();
                 ai::validate_messages(history);
@@ -234,9 +235,9 @@ int main(int argc, char** argv) try {
                         require(message.content.find("第二句") == std::string::npos,
                                 "unpublished narration must be absent from context");
             }
-            agent.restore_state(state, game.chat);
+            agent.restore_state(state);
             tools.waiting = false;
-            const auto reply = agent.respond(game.chat, group);
+            const auto reply = agent.respond(group);
             require(reply.text == "收到新行动。", "resume from latest user input");
             require(tools.second == 0, "unexecuted tool must stay unexecuted");
             if (mode == "tool" || mode == "paused") require(tools.first == 1, "keep completed tool");

@@ -1,6 +1,6 @@
-#include "ai/ollama_model_client.h"
+#include "ai/model/ollama/ollama_model_client.h"
 
-#include "ai/chat_completions.h"
+#include "ai/model/protocol/chat_completions.h"
 
 #include <utility>
 #include <map>

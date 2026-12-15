@@ -1,4 +1,4 @@
-#include "ai/chat_completions.h"
+#include "ai/model/protocol/chat_completions.h"
 
 #include <set>
 #include <stdexcept>

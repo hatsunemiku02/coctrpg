@@ -1,6 +1,6 @@
 #pragma once
 
-#include "coctrpg/agent.h"
+#include "coctrpg/agent_factory.h"
 #include "coctrpg/chat.h"
 
 #include <map>
@@ -13,7 +13,8 @@ enum class GameRole { kp, pl, npc };
 
 class ParticipantManager {
 public:
-    explicit ParticipantManager(Chat& chat, FunctionTools* tools = nullptr);
+    explicit ParticipantManager(Chat& chat, FunctionTools* tools = nullptr,
+                                std::shared_ptr<const ai::AgentFactory> factory = {});
 
     // 可信登记入口；Game 负责管理权限和默认授权。
     void add(Participant participant, GameRole role,
@@ -33,6 +34,7 @@ private:
 
     Chat& chat_;
     FunctionTools* tools_;
+    std::shared_ptr<const ai::AgentFactory> factory_;
     std::map<std::string, Entry> participants_;
 };
 

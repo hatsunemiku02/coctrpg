@@ -20,6 +20,7 @@ struct GameConfig {
     Participant kp{"kp", "KP", ParticipantType::human};
     Participant pl{"player", "玩家", ParticipantType::human};
     std::optional<AgentConfig> kp_agent;
+    std::shared_ptr<const ai::AgentFactory> agent_factory;
     std::vector<RuleSource> rules;
     std::unique_ptr<MaterialRetriever> retriever = make_keyword_retriever();
     std::vector<RuleSource> scenario;

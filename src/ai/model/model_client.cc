@@ -1,5 +1,5 @@
 #include "coctrpg/model_client.h"
-#include "ai/chat_completion_stream.h"
+#include "ai/model/protocol/chat_completion_stream.h"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>

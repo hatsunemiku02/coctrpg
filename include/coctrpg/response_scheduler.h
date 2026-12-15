@@ -1,7 +1,7 @@
 #pragma once
 
 #include "coctrpg/chat.h"
-#include "coctrpg/model.h"
+#include "coctrpg/agent_types.h"
 
 #include <chrono>
 #include <memory>
@@ -18,7 +18,7 @@ struct ResponseSchedule {
 struct ResponseEvent {
     std::string participant_id;
     GroupId group = 0;
-    ModelReply reply;
+    AgentReply reply;
     std::string error;
     bool request_limit_reached = false;
 };

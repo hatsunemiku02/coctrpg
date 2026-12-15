@@ -1,7 +1,7 @@
 #include "coctrpg/response_scheduler.h"
 
 #include "coctrpg/game/participant_manager.h"
-#include "coctrpg/model_client.h"
+#include "coctrpg/agent.h"
 #include "state.h"
 
 #include <algorithm>
@@ -145,7 +145,7 @@ struct ResponseScheduler::Impl {
                     continue;
                 }
                 if (entry.unfinished) {
-                    participants.agent(item.first.first).interrupt(chat, item.first.second);
+                    participants.agent(item.first.first).interrupt(item.first.second);
                     entry.running = false;
                     entry.unfinished = false;
                     entry.failed = false;
@@ -290,7 +290,7 @@ bool ResponseScheduler::interrupt(const std::string& actor,
     watch(participant_id);
     // 不先 scan：显式停止也撤销已排队的下一轮，等待玩家的新发言。
     const auto history = impl_->chat.messages(actor, group);
-    const auto stopped = agent.interrupt(impl_->chat, group);
+    const auto stopped = agent.interrupt(group);
     auto& entry = impl_->entries[{participant_id, group}];
     const auto queued = entry.pending || entry.forced;
     entry = impl_->make_entry(target);
@@ -307,7 +307,7 @@ std::vector<ResponseEvent> ResponseScheduler::poll(Clock::time_point now) {
     const auto advance = [&](const Impl::Key& key, Impl::Entry& entry) {
         try {
             auto result = impl_->participants.agent(key.first).step(
-                impl_->chat, key.second, entry.extra_prompt);
+                key.second, entry.extra_prompt);
             if (result) {
                 entry.running = false;
                 entry.unfinished = false;

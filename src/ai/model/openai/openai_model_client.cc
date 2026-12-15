@@ -1,6 +1,6 @@
-#include "ai/openai_model_client.h"
+#include "ai/model/openai/openai_model_client.h"
 
-#include "ai/chat_completions.h"
+#include "ai/model/protocol/chat_completions.h"
 
 #include <stdexcept>
 #include <utility>

@@ -1,4 +1,4 @@
-#include "ai/chat_completion_stream.h"
+#include "ai/model/protocol/chat_completion_stream.h"
 
 #include <stdexcept>
 #include <utility>

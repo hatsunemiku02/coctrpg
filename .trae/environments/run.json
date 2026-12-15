@@ -16,6 +16,21 @@
       "open": {
         "type": "terminal"
       }
+    },
+    {
+      "id": "solo-qwen4-local",
+      "name": "本地 Qwen4 AI KP 跑团",
+      "command": "bash scripts/play-solo.sh --config config/qwen4-local.json",
+      "cwd": ".",
+      "background": true,
+      "source": "agent",
+      "readiness": {
+        "outputPatterns": ["CoC TRPG · AI KP 模式", "角色卡已载入：lin_zhou"],
+        "timeoutMs": 120000
+      },
+      "open": {
+        "type": "terminal"
+      }
     }
   ]
 }

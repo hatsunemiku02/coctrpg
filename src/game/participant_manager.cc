@@ -6,8 +6,10 @@
 
 namespace coctrpg {
 
-ParticipantManager::ParticipantManager(Chat& chat, FunctionTools* tools)
-    : chat_(chat), tools_(tools) {}
+ParticipantManager::ParticipantManager(Chat& chat, FunctionTools* tools,
+                                     std::shared_ptr<const ai::AgentFactory> factory)
+    : chat_(chat), tools_(tools),
+      factory_(factory ? std::move(factory) : std::make_shared<ai::AgentFactory>()) {}
 
 void ParticipantManager::add(Participant participant, GameRole role,
                              std::optional<AgentConfig> config) {
@@ -17,7 +19,7 @@ void ParticipantManager::add(Participant participant, GameRole role,
         if (participant.type != ParticipantType::ai) {
             throw std::invalid_argument("只能给 AI 参与者绑定模型。");
         }
-        agent = std::make_unique<ai::Agent>(id, std::move(*config), tools_, chat_.records());
+        agent = factory_->create(ai::AgentHost(chat_, id, tools_), std::move(*config));
     }
     chat_.add_participant(std::move(participant));
     participants_.emplace(id, Entry{role, std::move(agent)});
@@ -42,7 +44,7 @@ void ParticipantManager::bind_agent(const std::string& id, AgentConfig config) {
     if (chat_.participant(id).type != ParticipantType::ai) {
         throw std::invalid_argument("只能给 AI 参与者绑定模型。");
     }
-    auto agent = std::make_unique<ai::Agent>(id, std::move(config), tools_, chat_.records());
+    auto agent = factory_->create(ai::AgentHost(chat_, id, tools_), std::move(config));
     participants_.at(id).agent = std::move(agent);
 }
 
@@ -59,7 +61,7 @@ nlohmann::json ParticipantManager::save_state() const {
     nlohmann::json entries = nlohmann::json::object();
     for (const auto& p : participants_) {
         entries[p.first] = {{"role", p.second.role},
-                           {"agent", p.second.agent ? p.second.agent->save_state(chat_) : nlohmann::json{}}};
+                           {"agent", p.second.agent ? p.second.agent->save_state() : nlohmann::json{}}};
     }
     return entries;
 }
@@ -76,14 +78,10 @@ void ParticipantManager::restore_state(const nlohmann::json& value) {
                        role >= GameRole::kp && role <= GameRole::npc);
         std::unique_ptr<ai::Agent> agent;
         if (person.type == ParticipantType::ai) {
-            const auto found = participants_.find(it.key());
             // AI 身份允许尚未绑定模型，与 add 的行为一致。
             if (!it.value().at("agent").is_null()) {
-                agent = found != participants_.end() && found->second.agent
-                         ? std::move(found->second.agent)
-                         : ai::Agent::from_state(it.key(), it.value().at("agent"),
-                                                tools_, chat_.records(), configured);
-                agent->restore_state(it.value().at("agent"), chat_);
+                agent = factory_->restore(ai::AgentHost(chat_, it.key(), tools_),
+                                          it.value().at("agent"), configured);
             }
         } else {
             state::require(it.value().at("agent").is_null());

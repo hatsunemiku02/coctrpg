@@ -34,16 +34,19 @@ endif()
 
 add_library(coctrpg_runtime STATIC
     src/record/record.cc
-    src/ai/agent.cc
-    src/ai/model_client.cc
-    src/ai/model_client_factory.cc
-    src/ai/chat_completions.cc
-    src/ai/chat_completion_stream.cc
-    src/ai/input_budget.cc
-    src/ai/ollama_model_client.cc
-    src/ai/openai_model_client.cc
-    src/ai/openai_responses_model_client.cc
-    src/ai/response_scheduler.cc
+    src/ai/agent/agent.cc
+    src/ai/agent/agent_host.cc
+    src/ai/agent/agent_factory.cc
+    src/ai/agent/native/native_agent.cc
+    src/ai/model/model_client.cc
+    src/ai/model/model_client_factory.cc
+    src/ai/model/protocol/chat_completions.cc
+    src/ai/model/protocol/chat_completion_stream.cc
+    src/ai/agent/native/input_budget.cc
+    src/ai/model/ollama/ollama_model_client.cc
+    src/ai/model/openai/openai_model_client.cc
+    src/ai/model/openai/openai_responses_model_client.cc
+    src/ai/scheduler/response_scheduler.cc
     src/chat/chat.cc
     src/game/character_permissions.cc
     src/game/chat_permissions.cc
@@ -111,6 +114,10 @@ set_target_properties(coctrpg_runtime coctrpg_cli PROPERTIES
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(coctrpg_agent_runtime_test tests/agent_runtime_test.cc apps/console/config.cc)
+    target_include_directories(coctrpg_agent_runtime_test PRIVATE apps/console)
+    target_link_libraries(coctrpg_agent_runtime_test PRIVATE coctrpg_runtime)
+    add_test(NAME agent_runtime COMMAND coctrpg_agent_runtime_test)
     add_executable(coctrpg_interrupt_test tests/interrupt_test.cc)
     target_include_directories(coctrpg_interrupt_test PRIVATE src)
     target_link_libraries(coctrpg_interrupt_test PRIVATE coctrpg_runtime)

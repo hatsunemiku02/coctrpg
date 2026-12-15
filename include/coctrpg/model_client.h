@@ -12,9 +12,6 @@
 
 namespace coctrpg::ai {
 
-// 包括已取消但尚未结束的后台请求，供调度器约束实际并行数量。
-int pending_requests();
-
 struct Message {
     std::string role;
     std::string content;

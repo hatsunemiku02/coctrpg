@@ -92,60 +92,69 @@ std::unique_ptr<MaterialRetriever> make_retriever(const std::string& backend) {
 GameConfig load_config(const std::filesystem::path& path) {
     const auto config_path = std::filesystem::absolute(path);
     const auto document = read_config(config_path);
-    const auto& model = object_field(document, "model");
     AgentConfig config;
-    // 旧配置省略 backend 时仍按原有云端协议读取。
-    const auto backend = model.contains("backend") ? string_field(model, "backend") : "openai";
-    if (backend == "ollama") {
-        config.model.backend = ModelBackend::ollama;
-    } else if (backend == "openai" || backend == "openai_responses") {
-        config.model.backend = backend == "openai" ? ModelBackend::openai
-                                                 : ModelBackend::openai_responses;
-        config.model.timeout_seconds = 60;
-        config.context_window_tokens = 65536;
-        config.max_output_tokens = 2048;
-        config.summary_tokens = 1024;
-    } else {
-        throw std::runtime_error("未知模型后端：" + backend);
-    }
-    config.model.base_url = string_field(model, "base_url");
-    config.model.name = string_field(model, "name");
-    if (model.contains("api_key_env")) {
-        const auto key_env = string_field(model, "api_key_env");
-        const auto* key = std::getenv(key_env.c_str());
-        if (key == nullptr || *key == '\0') {
-            throw std::runtime_error("环境变量 " + key_env +
-                                     " 未设置，请先设置模型 API 密钥。");
-        }
-        config.model.api_key = key;
-    } else if (config.model.backend != ModelBackend::ollama) {
-        throw std::runtime_error("云端模型须配置 api_key_env。");
-    }
-    if (model.contains("reasoning_effort")) {
-        config.model.reasoning_effort = string_field(model, "reasoning_effort");
-    }
-    if (model.contains("thinking_budget")) {
-        const auto& budget = model["thinking_budget"];
-        if (!budget.is_number_integer() || budget < -1 || budget == 0 ||
-            budget > std::numeric_limits<int>::max()) {
-            throw std::runtime_error("配置项 thinking_budget 须为正整数或 -1（不设上限）。");
-        }
-        config.model.thinking_budget = budget.get<int>();
-    }
-    if (model.contains("pricing")) {
-        const auto& price = object_field(model, "pricing");
-        config.model.pricing["currency"] = string_field(price, "currency");
-        for (const auto* field : {"input_per_million", "output_per_million",
-                                  "cached_input_per_million"}) {
-            if (!price.contains(field)) continue;
-            if (!price[field].is_number() || !std::isfinite(price[field].get<double>()) ||
-                price[field] < 0) {
-                throw std::runtime_error(std::string("模型单价无效：") + field);
-            }
-            config.model.pricing[field] = price[field];
-        }
-    }
     if (document.contains("agent")) {
+        const auto& agent = object_field(document, "agent");
+        if (agent.contains("runtime")) config.runtime = string_field(agent, "runtime");
+        if (agent.contains("runtime_options"))
+            config.runtime_options = object_field(agent, "runtime_options");
+    }
+    const auto model = config.runtime == "native" ? object_field(document, "model")
+                                                 : nlohmann::json::object();
+    if (config.runtime == "native") {
+        // 旧配置省略 backend 时仍按原有云端协议读取。
+        const auto backend = model.contains("backend") ? string_field(model, "backend") : "openai";
+        if (backend == "ollama") {
+            config.model.backend = ModelBackend::ollama;
+        } else if (backend == "openai" || backend == "openai_responses") {
+            config.model.backend = backend == "openai" ? ModelBackend::openai
+                                                     : ModelBackend::openai_responses;
+            config.model.timeout_seconds = 60;
+            config.context_window_tokens = 65536;
+            config.max_output_tokens = 2048;
+            config.summary_tokens = 1024;
+        } else {
+            throw std::runtime_error("未知模型后端：" + backend);
+        }
+        config.model.base_url = string_field(model, "base_url");
+        config.model.name = string_field(model, "name");
+        if (model.contains("api_key_env")) {
+            const auto key_env = string_field(model, "api_key_env");
+            const auto* key = std::getenv(key_env.c_str());
+            if (key == nullptr || *key == '\0') {
+                throw std::runtime_error("环境变量 " + key_env +
+                                         " 未设置，请先设置模型 API 密钥。");
+            }
+            config.model.api_key = key;
+        } else if (config.model.backend != ModelBackend::ollama) {
+            throw std::runtime_error("云端模型须配置 api_key_env。");
+        }
+        if (model.contains("reasoning_effort")) {
+            config.model.reasoning_effort = string_field(model, "reasoning_effort");
+        }
+        if (model.contains("thinking_budget")) {
+            const auto& budget = model["thinking_budget"];
+            if (!budget.is_number_integer() || budget < -1 || budget == 0 ||
+                budget > std::numeric_limits<int>::max()) {
+                throw std::runtime_error("配置项 thinking_budget 须为正整数或 -1（不设上限）。");
+            }
+            config.model.thinking_budget = budget.get<int>();
+        }
+        if (model.contains("pricing")) {
+            const auto& price = object_field(model, "pricing");
+            config.model.pricing["currency"] = string_field(price, "currency");
+            for (const auto* field : {"input_per_million", "output_per_million",
+                                      "cached_input_per_million"}) {
+                if (!price.contains(field)) continue;
+                if (!price[field].is_number() || !std::isfinite(price[field].get<double>()) ||
+                    price[field] < 0) {
+                    throw std::runtime_error(std::string("模型单价无效：") + field);
+                }
+                config.model.pricing[field] = price[field];
+            }
+        }
+    }
+    if (config.runtime == "native" && document.contains("agent")) {
         const auto& limits = object_field(document, "agent");
         struct Limit {
             const char* name;
@@ -190,11 +199,13 @@ GameConfig load_config(const std::filesystem::path& path) {
     if (config.context.find_first_not_of(" \t\r\n") == std::string::npos) {
         throw std::runtime_error("KP 剧本概述不能为空。");
     }
-    config.compaction_prompt = read_text(resolve_path(resources,
-        kp.contains("compaction_prompt_file") ? string_field(kp, "compaction_prompt_file")
-                                             : "prompts/compaction.txt"));
-    if (config.compaction_prompt.find_first_not_of(" \t\r\n") == std::string::npos)
-        throw std::runtime_error("压缩提示词不能为空。");
+    if (config.runtime == "native") {
+        config.compaction_prompt = read_text(resolve_path(resources,
+            kp.contains("compaction_prompt_file") ? string_field(kp, "compaction_prompt_file")
+                                                 : "prompts/compaction.txt"));
+        if (config.compaction_prompt.find_first_not_of(" \t\r\n") == std::string::npos)
+            throw std::runtime_error("压缩提示词不能为空。");
+    }
     GameConfig game;
     if (document.contains("response_schedule")) {
         const auto& schedule = object_field(document, "response_schedule");

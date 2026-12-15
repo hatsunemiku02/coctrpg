@@ -42,7 +42,7 @@ void pause(ai::Agent& agent, Chat& chat, GroupId group,
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
     while (!agent.request_limit_reached(group)) {
         require(std::chrono::steady_clock::now() < deadline, "pause timed out");
-        try { agent.step(chat, group, instruction); }
+        try { agent.step(group, instruction); }
         catch (const std::exception&) {
             require(agent.request_limit_reached(group), "unexpected failure before pause");
         }
@@ -81,7 +81,8 @@ int main(int argc, char** argv) try {
     game_config.kp_agent = config;
     Game game(std::move(game_config));
     Tools tools;
-    ai::Agent agent("kp", config, &tools);
+    auto runtime = ai::AgentFactory{}.create(ai::AgentHost(game.chat, "kp", &tools), config);
+    auto& agent = *runtime;
     const auto group = game.main_group_id();
     if (mode == "compact") {
         for (int i = 0; i < 12; ++i)
@@ -98,54 +99,54 @@ int main(int argc, char** argv) try {
 
     if (mode == "compact_active") {
         pause(agent, game.chat, group, "Opening turn instruction");
-        agent.restore_state(agent.save_state(game.chat), game.chat);
+        agent.restore_state(agent.save_state());
         agent.resolve_request_limit(group, RequestLimitAction::finish_response);
-        agent.respond(game.chat, group);
+        agent.respond(group);
         require(tools.changes == 2 && tools.snapshots == 1, "compaction must preserve active turn state");
     } else if (mode == "sequence" || mode == "compact") {
-        agent.respond(game.chat, group, "Opening turn instruction");
+        agent.respond(group, "Opening turn instruction");
         require(tools.changes == 1 && tools.snapshots == 1,
                 "tool continuation must reuse the original progress snapshot");
         game.chat.send_message("player", group, "Second turn");
-        agent.respond(game.chat, group);
-        agent.respond(game.chat, group, "Save turn instruction: summarize confirmed facts");
-        const auto saved = agent.save_state(game.chat);
+        agent.respond(group);
+        agent.respond(group, "Save turn instruction: summarize confirmed facts");
+        const auto saved = agent.save_state();
         const auto& history = saved["sessions"][0]["history"];
         require(std::any_of(history.begin(), history.end(), [](const Json& message) {
             return message.value("context_key", "") == "turn" &&
                 message["content"].get<std::string>().find("Save turn instruction") != std::string::npos;
         }), "save instruction must remain in durable history");
-        agent.restore_state(saved, game.chat);
+        agent.restore_state(saved);
         game.chat.send_message("player", group, "Continue after restore");
-        agent.respond(game.chat, group);
+        agent.respond(group);
         game.add_participant("player", {"guest", "New member"}, GameRole::pl);
         game.chat.send_message("guest", group, "Joined turn");
-        agent.respond(game.chat, group);
+        agent.respond(group);
         require(tools.snapshots == 5, "each new turn must take exactly one snapshot");
     } else {
         pause(agent, game.chat, group);
         require(tools.changes == 1 && tools.snapshots == 1, "completed effect/snapshot count");
-        const auto saved = agent.save_state(game.chat);
-        agent.restore_state(saved, game.chat);
+        const auto saved = agent.save_state();
+        agent.restore_state(saved);
         if (mode == "interrupt") {
-            require(agent.interrupt(game.chat, group), "paused turn must be interruptible");
-            agent.restore_state(agent.save_state(game.chat), game.chat);
+            require(agent.interrupt(group), "paused turn must be interruptible");
+            agent.restore_state(agent.save_state());
             game.chat.send_message("player", group, "Continue after interrupt");
-            agent.respond(game.chat, group);
+            agent.respond(group);
         } else {
             agent.resolve_request_limit(group, RequestLimitAction::finish_response);
             if (mode == "reject") {
                 bool rejected = false;
-                try { agent.respond(game.chat, group); }
+                try { agent.respond(group); }
                 catch (const std::exception& error) {
                     rejected = std::string(error.what()).find("模型仍请求工具") != std::string::npos;
                 }
                 require(rejected && tools.changes == 1, "disabled tool must be rejected without effects");
-                require(agent.interrupt(game.chat, group), "failed final request can be interrupted");
+                require(agent.interrupt(group), "failed final request can be interrupted");
             } else {
-                agent.respond(game.chat, group);
+                agent.respond(group);
                 game.chat.send_message("player", group, "Next turn after finish");
-                agent.respond(game.chat, group);
+                agent.respond(group);
                 require(tools.changes == 1 && tools.snapshots == 2, "finish must not execute pending tools");
             }
         }

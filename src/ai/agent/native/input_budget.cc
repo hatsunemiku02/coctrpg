@@ -1,4 +1,4 @@
-#include "ai/input_budget.h"
+#include "ai/agent/native/input_budget.h"
 
 #include <algorithm>
 #include <cmath>

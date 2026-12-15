@@ -1,8 +1,8 @@
 #include "coctrpg/model_client.h"
 
-#include "ai/ollama_model_client.h"
-#include "ai/openai_model_client.h"
-#include "ai/openai_responses_model_client.h"
+#include "ai/model/ollama/ollama_model_client.h"
+#include "ai/model/openai/openai_model_client.h"
+#include "ai/model/openai/openai_responses_model_client.h"
 
 #include <stdexcept>
 #include <utility>

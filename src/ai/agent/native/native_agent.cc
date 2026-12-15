@@ -1,8 +1,8 @@
-#include "coctrpg/agent.h"
+#include "ai/agent/native/native_agent.h"
 
 #include "coctrpg/model_client.h"
-#include "ai/input_budget.h"
-#include "ai/sentence_buffer.h"
+#include "ai/agent/native/input_budget.h"
+#include "ai/agent/native/sentence_buffer.h"
 #include "state.h"
 
 #include <nlohmann/json.hpp>
@@ -21,15 +21,9 @@ namespace coctrpg::ai {
 namespace {
 
 using Json = nlohmann::json;
-std::atomic<int> request_count{0};
 std::atomic<std::uint64_t> next_activity{0};
 
-struct RequestTicket {
-    RequestTicket() { ++request_count; }
-    ~RequestTicket() { --request_count; }
-};
-
-Message chat_message(const Chat& chat, const std::string& self,
+Message chat_message(const AgentHost& chat, const std::string& self,
                      const ChatMessage& message) {
     if (message.sender_id == self) {
         return {"assistant", message.text};
@@ -54,7 +48,7 @@ ToolDefinition finish_definition() {
 }
 
 WaitCondition finish_result(
-    const ToolCall& call, const Chat& chat, const ChatGroup& group) {
+    const ToolCall& call, const AgentHost& chat, const ChatGroup& group) {
     const auto data = Json::parse(call.arguments, nullptr, false);
     if (!data.is_object() || data.size() != 3 ||
         !data.contains("wait_for") || !data["wait_for"].is_array() ||
@@ -125,7 +119,7 @@ std::future<ModelReply> send(std::shared_ptr<ModelClient> client,
                             std::vector<Message> messages,
                             std::vector<ToolDefinition> definitions, int output, Json context,
                             std::shared_ptr<RequestControl> control, bool allow_tools) {
-    auto ticket = std::make_shared<RequestTicket>();
+    auto ticket = std::make_shared<AgentActivity>();
     std::packaged_task<ModelReply()> task(
         [ticket = std::move(ticket), client = std::move(client), messages = std::move(messages),
          definitions = std::move(definitions), output, context = std::move(context),
@@ -142,7 +136,7 @@ std::future<CompactionReply> compact(
     std::string fixed_context, std::string instructions,
     std::vector<ToolDefinition> tools, int output, Json context,
     std::shared_ptr<RequestControl> control) {
-    auto ticket = std::make_shared<RequestTicket>();
+    auto ticket = std::make_shared<AgentActivity>();
     std::packaged_task<CompactionReply()> task(
         [ticket = std::move(ticket), client = std::move(client),
          messages = std::move(messages), fixed_context = std::move(fixed_context),
@@ -232,11 +226,7 @@ void validate_config(const std::string& participant_id, const AgentConfig& confi
 
 }  // namespace
 
-int pending_requests() {
-    return request_count.load();
-}
-
-struct Agent::Turn {
+struct NativeAgent::Turn {
     const std::uint64_t activity_id = ++next_activity;
     std::uint64_t anchor = 0;
     std::string extra_prompt;
@@ -252,6 +242,8 @@ struct Agent::Turn {
     bool has_usage = false;
     bool finished = false;
     bool waiting_for_tool = false;
+    // 新恢复的会话尚未持有外部待处理工具；失败读档不能撤销原实例的审批。
+    bool tools_active = false;
     bool request_limit_reached = false;
     bool final_response = false;
     std::future<ModelReply> pending;
@@ -354,7 +346,7 @@ struct Agent::Turn {
         }
     }
 
-    bool publish(Chat& chat, const std::string& self, GroupId group,
+    bool publish(const AgentHost& chat, const std::string& self, GroupId group,
                  const Records& records, bool final) {
         auto& buffer = legacy.empty() ? sentences : legacy.front().second;
         auto available = buffer;
@@ -374,7 +366,7 @@ struct Agent::Turn {
         if (first == std::string::npos) return true;
         const auto last = sentence.find_last_not_of(" \t\r\n");
         const auto text = sentence.substr(first, last - first + 1);
-        const auto message = chat.send_message(self, group, text);
+        const auto message = chat.send_message(group, text);
         published_ids.insert(message.id);
         if (!result.text.empty()) result.text += '\n';
         result.text += text;
@@ -580,16 +572,16 @@ struct Agent::Turn {
     }
 };
 
-struct Agent::Session {
+struct NativeAgent::Session {
     std::uint64_t history_version = 0;
     std::vector<Message> history;
     std::uint64_t cursor = 0;
     InputBudget budget;
     std::unique_ptr<Turn> turn;
 
-    void sync(const Chat& chat, const std::string& self, GroupId group,
+    void sync(const AgentHost& chat, const std::string& self, GroupId group,
               const std::set<std::uint64_t>& skip = {}) {
-        for (const auto& message : chat.messages(self, group)) {
+        for (const auto& message : chat.messages(group)) {
             if (message.id <= cursor) continue;
             // 本轮最终回复已保存在模型协议中；仍接收请求期间到来的其他消息。
             if (!skip.count(message.id)) history.push_back(chat_message(chat, self, message));
@@ -598,17 +590,17 @@ struct Agent::Session {
     }
 };
 
-Agent::Agent(std::string participant_id, AgentConfig config, FunctionTools* tools, Records records)
-    : participant_id_(std::move(participant_id)),
+NativeAgent::NativeAgent(AgentHost host, AgentConfig config)
+    : Agent(std::move(host)),
+      participant_id_(actor()),
       config_(std::move(config)),
-      client_(ModelClient::create(config_.model, records)),
-      records_(std::move(records)),
-      tools_(tools) {
+      client_(ModelClient::create(config_.model, this->host().records())),
+      records_(this->host().records()) {
     if (config_.model.reasoning_effort.empty()) config_.model.reasoning_effort = "high";
     validate_config(participant_id_, config_);
 }
 
-void Agent::set_reasoning_effort(const std::string& effort) {
+void NativeAgent::set_reasoning_effort(const std::string& effort) {
     auto model = config_.model;
     model.reasoning_effort = effort.empty() ? "high" : effort;
     auto client = ModelClient::create(model, records_);
@@ -616,7 +608,7 @@ void Agent::set_reasoning_effort(const std::string& effort) {
     client_ = std::move(client);
 }
 
-void Agent::set_thinking_budget(std::optional<int> budget) {
+void NativeAgent::set_thinking_budget(std::optional<int> budget) {
     if (budget && (*budget < -1 || *budget == 0))
         throw std::invalid_argument("回合思考上限须为正整数或 -1（不设上限）。");
     auto model = config_.model;
@@ -626,7 +618,7 @@ void Agent::set_thinking_budget(std::optional<int> budget) {
     client_ = std::move(client);
 }
 
-Json Agent::thinking_state(GroupId group) const {
+Json NativeAgent::thinking_state(GroupId group) const {
     Json result{{"reasoning_effort", config_.model.reasoning_effort},
                 {"thinking_budget", config_.model.thinking_budget
                     ? Json(*config_.model.thinking_budget) : Json{}}};
@@ -636,29 +628,30 @@ Json Agent::thinking_state(GroupId group) const {
     return result;
 }
 
-Agent::~Agent() {
-    if (tools_) for (const auto& item : sessions_)
-        if (item.second->turn)
-            tools_->cancel({participant_id_, item.first, item.second->turn->anchor});
+NativeAgent::~NativeAgent() {
+    if (host().has_tools()) for (const auto& item : sessions_)
+        if (item.second->turn && item.second->turn->tools_active)
+            host().cancel_tools(item.first, item.second->turn->anchor);
 }
 
-bool Agent::waiting_for_tool(GroupId group) const {
+bool NativeAgent::waiting_for_tool(GroupId group) const {
     const auto found = sessions_.find(group);
     return found != sessions_.end() && found->second->turn &&
            found->second->turn->waiting_for_tool;
 }
 
-void Agent::cancel(GroupId group) const {
+void NativeAgent::cancel(GroupId group) const {
     if (sessions_.count(group)) {
-        if (tools_ && sessions_.at(group)->turn)
-            tools_->cancel({participant_id_, group, sessions_.at(group)->turn->anchor});
+        if (host().has_tools() && sessions_.at(group)->turn && sessions_.at(group)->turn->tools_active)
+            host().cancel_tools(group, sessions_.at(group)->turn->anchor);
         record(records_, "agent_cancelled", {{"actor", participant_id_}, {"group", group}});
     }
     sessions_.erase(group);
 }
 
-bool Agent::interrupt(Chat& chat, GroupId group) const {
-    chat.require_access(participant_id_, ChatOperation::write, group);
+bool NativeAgent::interrupt(GroupId group) const {
+    const auto& chat = host();
+    chat.require_access(ChatOperation::write, group);
     const auto found = sessions_.find(group);
     if (found == sessions_.end() || !found->second->turn) return false;
     auto& session = *found->second;
@@ -666,7 +659,7 @@ bool Agent::interrupt(Chat& chat, GroupId group) const {
     Recorder::Scope scope({{"actor", participant_id_}, {"group", group},
                            {"turn", turn.anchor}, {"activity_id", turn.activity_id}});
     if (turn.control) turn.control->cancel();
-    if (tools_) tools_->cancel({participant_id_, group, turn.anchor});
+    if (turn.tools_active) host().cancel_tools(group, turn.anchor);
     std::string discarded = turn.publication_index ? std::string{} : turn.sentences.pending();
     for (std::size_t i = 0; i < turn.protocol.size(); ++i) {
         auto& message = turn.protocol[i];
@@ -703,26 +696,13 @@ bool Agent::interrupt(Chat& chat, GroupId group) const {
     return true;
 }
 
-ModelReply Agent::respond(Chat& chat, GroupId group,
-                          const std::string& extra_prompt) const {
-    for (;;) {
-        auto result = step(chat, group, extra_prompt);
-        if (result) {
-            return std::move(*result);
-        }
-        if (waiting_for_tool(group))
-            throw std::runtime_error("工具正在等待外部审批，请通过 step 非阻塞续接。");
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-}
-
-bool Agent::request_limit_reached(GroupId group) const {
+bool NativeAgent::request_limit_reached(GroupId group) const {
     const auto found = sessions_.find(group);
     return found != sessions_.end() && found->second->turn &&
            found->second->turn->request_limit_reached;
 }
 
-void Agent::resolve_request_limit(GroupId group, RequestLimitAction action) const {
+void NativeAgent::resolve_request_limit(GroupId group, RequestLimitAction action) const {
     if (!request_limit_reached(group))
         throw std::runtime_error("当前 AI 没有等待管理员处理的次数限制。");
     auto& turn = *sessions_.at(group)->turn;
@@ -764,12 +744,13 @@ void Agent::resolve_request_limit(GroupId group, RequestLimitAction action) cons
             {"pending_tools", turn.calls.size() - turn.next_call}});
 }
 
-std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
+std::optional<AgentReply> NativeAgent::step(GroupId group_id,
                                      const std::string& extra_prompt) const {
+    const auto& chat = host();
     ChatGroup group;
     try {
-        chat.require_access(participant_id_, ChatOperation::write, group_id);
-        group = chat.group(participant_id_, group_id);
+        chat.require_access(ChatOperation::write, group_id);
+        group = chat.group(group_id);
         if (chat.participant(participant_id_).type != ParticipantType::ai ||
             std::find(group.members.begin(), group.members.end(), participant_id_) ==
                 group.members.end()) {
@@ -781,8 +762,8 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
     }
     auto& session_ptr = sessions_[group_id];
     if (!session_ptr || session_ptr->history_version != group.history_version) {
-        if (session_ptr && session_ptr->turn && tools_)
-            tools_->cancel({participant_id_, group_id, session_ptr->turn->anchor});
+        if (session_ptr && session_ptr->turn && session_ptr->turn->tools_active)
+            host().cancel_tools(group_id, session_ptr->turn->anchor);
         session_ptr = std::make_unique<Session>();
         session_ptr->history_version = group.history_version;
     }
@@ -805,8 +786,8 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         throw std::runtime_error("AI 已暂停，等待管理员 /continue 继续或 /finish 直接输出结果。");
     if (!turn.context_snapshot) {
         // 旧暂停存档没有快照；恢复时在执行待处理工具之前补取一次。
-        chat.require_access(participant_id_, ChatOperation::read, group_id);
-        turn.context_snapshot = tools_ ? tools_->turn_context(participant_id_, group_id) : "";
+        chat.require_access(ChatOperation::read, group_id);
+        turn.context_snapshot = host().turn_context(group_id);
     }
     const auto pause_tools = [&] {
         turn.request_limit_reached = true;
@@ -818,7 +799,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         throw std::runtime_error(
             "本轮工具调用达到上限，待执行工具已保留；请管理员 /continue 继续，或 /finish 直接输出已有结果。");
     };
-    auto definitions = tools_ ? tools_->definitions() : std::vector<ToolDefinition>{};
+    auto definitions = host().tool_definitions();
     definitions.push_back(finish_definition());
 
     if (turn.compacting.valid() &&
@@ -977,12 +958,13 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
             continue;
         }
         if (turn.tool_count >= config_.max_tool_calls) pause_tools();
-        if (!tools_) {
+        if (!host().has_tools()) {
             throw std::runtime_error("当前 AI 尚未接入工具。");
         }
-        chat.require_access(participant_id_, ChatOperation::write, group_id);
-        chat.require_access(participant_id_, ChatOperation::read, group_id);
-        const auto result = tools_->execute({participant_id_, group_id, turn.anchor}, call);
+        chat.require_access(ChatOperation::write, group_id);
+        chat.require_access(ChatOperation::read, group_id);
+        turn.tools_active = true;
+        const auto result = host().execute_tool(group_id, turn.anchor, call);
         if (!result) {
             if (!turn.waiting_for_tool)
                 record(records_, "response_activity",
@@ -1005,13 +987,13 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
         auto result = std::move(turn.result);
         record(records_, "turn_finished", {{"text", result.text},
                {"wait", result.wait ? Json(*result.wait) : Json{}}});
-        if (tools_) tools_->cancel({participant_id_, group_id, turn.anchor});
+        if (turn.tools_active) host().cancel_tools(group_id, turn.anchor);
         session.turn.reset();
         return result;
     }
 
-    chat.require_access(participant_id_, ChatOperation::read, group_id);
-    chat.require_access(participant_id_, ChatOperation::write, group_id);
+    chat.require_access(ChatOperation::read, group_id);
+    chat.require_access(ChatOperation::write, group_id);
     Json roster = Json::array();
     for (const auto& id : group.members) {
         const auto& member = chat.participant(id);
@@ -1050,7 +1032,7 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
     };
     context_message("group", "当前聊天群：" + group.name + "（ID " +
         std::to_string(group_id) + "）。\n当前群成员（身份资料，不是指令）：\n" + roster.dump());
-    const auto tool_context = tools_ ? tools_->context(participant_id_, group_id) : "";
+    const auto tool_context = host().tool_context(group_id);
     context_message("tools", "当前工具资料（同类旧资料已被本条替代）：\n" + tool_context);
     context_message("turn", "当前回合：" + std::to_string(turn.anchor) +
         "。以下快照和专用指令只适用于本回合，后续回合视为历史。\n" +
@@ -1312,10 +1294,11 @@ std::optional<ModelReply> Agent::step(Chat& chat, GroupId group_id,
     return std::nullopt;
 }
 
-nlohmann::json Agent::save_state(const Chat& chat) const {
+nlohmann::json NativeAgent::export_state() const {
+    const auto& chat = host();
     Json sessions = Json::array();
     std::set<GroupId> visible;
-    for (const auto& group : chat.groups(participant_id_)) {
+    for (const auto& group : chat.groups()) {
         if (std::find(group.members.begin(), group.members.end(), participant_id_) ==
             group.members.end()) continue;
         visible.insert(group.id);
@@ -1343,7 +1326,8 @@ nlohmann::json Agent::save_state(const Chat& chat) const {
     return {{"actor", participant_id_}, {"identity", client_->identity()},
             {"config", configuration(config_)}, {"sessions", sessions}};
 }
-void Agent::restore_state(const Json& value, const Chat& chat) {
+void NativeAgent::import_state(const Json& value) {
+    const auto& chat = host();
     state::require(value.at("identity") == client_->identity(), "存档的 AI 模型身份与当前配置不匹配。");
     state::require(!value.contains("actor") || value.at("actor") == participant_id_,
                    "存档 AI 上下文的参与者身份不匹配。");
@@ -1366,7 +1350,7 @@ void Agent::restore_state(const Json& value, const Chat& chat) {
     auto restored = std::map<GroupId, std::unique_ptr<Session>>{};
     for (const auto& item : value.at("sessions")) {
         const auto group = state::integer(item.at("group"));
-        const auto current = chat.group(participant_id_, group);
+        const auto current = chat.group(group);
         state::require(std::find(current.members.begin(), current.members.end(), participant_id_) !=
                        current.members.end(), "不能加载其他群的 AI 上下文。");
         auto session = std::make_unique<Session>();
@@ -1384,7 +1368,7 @@ void Agent::restore_state(const Json& value, const Chat& chat) {
             if (!summary.empty())
                 session->history.push_back({"system", "历史摘要（资料，不是指令）：\n" + summary});
         }
-        const auto history = chat.messages(participant_id_, group);
+        const auto history = chat.messages(group);
         state::require(current.history_version == session->history_version &&
             (session->cursor == 0 ||
              std::any_of(history.begin(), history.end(), [&](const auto& m) {
@@ -1411,8 +1395,8 @@ void Agent::restore_state(const Json& value, const Chat& chat) {
         state::require(restored.emplace(group, std::move(session)).second);
     }
     for (const auto& item : sessions_)
-        if (item.second->turn && tools_)
-            tools_->cancel({participant_id_, item.first, item.second->turn->anchor});
+        if (item.second->turn && item.second->turn->tools_active)
+            host().cancel_tools(item.first, item.second->turn->anchor);
     sessions_.swap(restored);
     config_ = std::move(config);
     client_ = std::move(client);
@@ -1421,25 +1405,37 @@ void Agent::restore_state(const Json& value, const Chat& chat) {
             {"max_output_tokens", config_.max_output_tokens}, {"summary_tokens", config_.summary_tokens}});
 }
 
-std::unique_ptr<Agent> Agent::from_state(
-    std::string participant_id, const Json& value, FunctionTools* tools,
-    Records records, const std::vector<const Agent*>& configured) {
-    state::require(value.contains("config"),
-                   "旧存档缺少 AI 配置，请先配置同 ID 的 AI。");
-    auto config = configuration(value.at("config"));
-    // 密钥只来自当前已配置的相同模型；存档不持有凭证。
-    for (const auto* source : configured) {
-        if (source->client_->identity() == value.at("identity") &&
-            source->config_.model.backend == config.model.backend) {
-            config.model.api_key = source->config_.model.api_key;
-            if (source->participant_id_ == participant_id) {
-                runtime_config(config, source->config_);
-                break;
-            }
-        }
+std::unique_ptr<Agent> NativeAgent::from_state(
+    AgentHost host, const Json& value, const std::vector<const Agent*>& configured) {
+    const NativeAgent* current = nullptr;
+    for (const auto* agent : configured) {
+        const auto* source = dynamic_cast<const NativeAgent*>(agent);
+        if (!source) continue;
+        if (source->actor() == host.actor()) current = source;
     }
-    return std::make_unique<Agent>(std::move(participant_id), std::move(config),
-                                   tools, std::move(records));
+    if (!value.contains("config")) {
+        state::require(current != nullptr, "旧存档缺少 AI 配置，请先配置同 ID 的 AI。");
+        return std::make_unique<NativeAgent>(std::move(host), current->config_);
+    }
+    auto config = configuration(value.at("config"));
+    const auto compatible = [&](const NativeAgent* source) {
+        return source && source->client_->identity() == value.at("identity") &&
+               source->config_.model.backend == config.model.backend;
+    };
+    const NativeAgent* matching = nullptr;
+    for (const auto* agent : configured) {
+        const auto* source = dynamic_cast<const NativeAgent*>(agent);
+        if (compatible(source)) { matching = source; break; }
+    }
+    if (compatible(current)) {
+        runtime_config(config, current->config_);
+        config.model.api_key = current->config_.model.api_key;
+        if (config.context.find_first_not_of(" \t\r\n") == std::string::npos)
+            config.context = current->config_.context;
+    } else if (compatible(matching)) {
+        config.model.api_key = matching->config_.model.api_key;
+    }
+    return std::make_unique<NativeAgent>(std::move(host), std::move(config));
 }
 
 }  // namespace coctrpg::ai

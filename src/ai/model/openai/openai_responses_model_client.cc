@@ -1,4 +1,4 @@
-#include "ai/openai_responses_model_client.h"
+#include "ai/model/openai/openai_responses_model_client.h"
 
 #include <map>
 #include <set>

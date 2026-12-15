@@ -42,7 +42,7 @@ Game::Game(GameConfig config)
       retrieval_approvals(admin_id_, chat),
       tool_robot("tools", chat, characters, dice, &materials, &progress, &scenario_materials,
                  &retrieval_approvals),
-      participants(chat, &tool_robot),
+      participants(chat, &tool_robot, std::move(config.agent_factory)),
       responses(chat, participants, config.response_schedule) {
     validate_participant(config.kp, config.kp_agent);
     if (config.pl.type != ParticipantType::human) {

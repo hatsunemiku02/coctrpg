@@ -208,7 +208,7 @@ void print_combat(const CombatState& combat) {
               << combat.order.at(combat.turn) << "\n";
 }
 
-void print_checks(std::ostream& output, GroupId group, const ModelReply& reply) {
+void print_checks(std::ostream& output, GroupId group, const AgentReply& reply) {
     for (const auto& tool : reply.tool_results) {
         if (tool.call.name != "check") continue;
         const auto result = nlohmann::json::parse(tool.result, nullptr, false);
@@ -1114,6 +1114,11 @@ bool Console::command(const std::vector<std::string>& args) {
             game_->chat.participant(id).type != ParticipantType::ai)
             throw std::runtime_error("思考设置只能查看或修改当前群的 AI 成员。");
         auto& agent = game_->participants.agent(id);
+        const auto capabilities = agent.capabilities();
+        if ((effort && !capabilities.reasoning_effort) ||
+            (budget && !capabilities.thinking_budget) ||
+            (!effort && !budget && !capabilities.reasoning_effort && !capabilities.thinking_budget))
+            throw std::runtime_error("当前 Agent 后端不支持所请求的思考控制。");
         if (effort) agent.set_reasoning_effort(args[1]);
         if (budget) agent.set_thinking_budget(args[2] == "unlimited"
             ? std::optional<int>{} : std::optional<int>{number<int>(args[2])});
